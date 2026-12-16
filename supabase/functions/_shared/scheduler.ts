@@ -9,6 +9,7 @@ import { jamaatPolicy, pickMosque } from "./jamaatCore.js";
 import { LEGACY_REMINDER_KINDS, activeRulesFor, planRuleJobsForUser } from "./ruleCore.js";
 import { planAttendanceJobsForUser } from "./attendanceCore.js";
 import { BRAIN_PRAYERS, learnProfile, normalizeBrain, planBrainJobsForUser } from "./brainCore.js";
+import { planTelegramAnnouncement, planTelegramJobs } from "./telegram.ts";
 
 const PAGE = 500;
 
@@ -86,6 +87,8 @@ export async function planDueAnnouncements(db: SupabaseClient, now = new Date(),
       .eq("id", a.id).is("notified_at", null).select("id");
     if (!claimed?.length) continue;
     inserted += await enqueue(db, planAnnouncementJobs(a, users, global, now));
+    try { inserted += await planTelegramAnnouncement(db, a, now); }
+    catch (e) { await healthLog(db, "telegram", "warning", `Telegram announcement planning failed: ${String((e as Error)?.message || e).slice(0, 300)}`); }
   }
   return inserted;
 }
@@ -231,9 +234,13 @@ export async function runScheduler(db: SupabaseClient, now = new Date()) {
   }
 
   inserted += await planDueAnnouncements(db, now);
+  // Telegram: the same prayer times, planned into the same queue. A Telegram problem never stops the rest.
+  let telegram: any = null;
+  try { telegram = await planTelegramJobs(db, { now, lookaheadHours: lookahead }); inserted += telegram.inserted || 0; }
+  catch (e) { await healthLog(db, "telegram", "warning", `Telegram planning failed: ${String((e as Error)?.message || e).slice(0, 300)}`); }
   const attendance = attSchedules?.length || 0;
   await healthLog(db, "scheduler", "ok", `users ${users}, planned ${planned}, new ${inserted}${moved ? `, moved ${moved}` : ""}${brain.enabled ? ", brain on" : ""}${rules.length ? `, rules ${rules.length}` : ""}${attendance ? `, attendance ${attendance}` : ""}`, { users, planned, inserted, moved, lookahead, rules: rules.length, attendance, brain: brain.enabled });
-  return { ok: true, users, planned, inserted, rulesMode, iftarMode, attendance, brain: brain.enabled };
+  return { ok: true, users, planned, inserted, rulesMode, iftarMode, attendance, brain: brain.enabled, telegram };
 }
 
 /**

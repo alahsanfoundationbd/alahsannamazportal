@@ -7,6 +7,9 @@ import { useNamaz } from "../context/NamazContext";
 import { Button, Card, Field, Notice, inputCls } from "../components/ui";
 import { isNativeApp, siteOrigin } from "../../native/platform";
 import { nativeGoogleSignIn } from "../../native/googleAuth";
+import { FaTelegramPlane } from "react-icons/fa";
+import TelegramCard from "../components/TelegramCard";
+import { callFn } from "../lib/telegram";
 
 // Email links and redirects must reach the public site (inside the app the page is on localhost).
 const origin = () => siteOrigin();
@@ -46,6 +49,30 @@ function GoogleButton({ next = "/namaz" }) {
   );
 }
 
+// "Log in with Telegram" (shown only when the admin has set up Telegram login; not inside the Android app).
+function TelegramLoginButton({ next = "/namaz" }) {
+  const { supabase, lang } = useNamaz();
+  const [on, setOn] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!supabase || isNativeApp()) return;
+    callFn(supabase, "telegram-auth", { action: "config" }).then((r) => setOn(Boolean(r?.enabled))).catch(() => setOn(false));
+  }, [supabase]);
+  if (!on) return null;
+  const go = async () => {
+    setBusy(true);
+    try {
+      const r = await callFn(supabase, "telegram-auth", { action: "start", mode: "login", next, lang });
+      window.location.assign(r.url);
+    } catch (e) { toast.error(e.message); setBusy(false); }
+  };
+  return (
+    <Button variant="outline" className="mb-3 w-full" onClick={go} disabled={busy}>
+      <FaTelegramPlane className="text-lg text-sky-500" aria-hidden />{lang === "en" ? "Continue with Telegram" : "Telegram দিয়ে লগইন"}
+    </Button>
+  );
+}
+
 export function NamazLogin() {
   const { t, supabase, user } = useNamaz();
   const navigate = useNavigate();
@@ -73,6 +100,7 @@ export function NamazLogin() {
 
   return (
     <Shell title={t("login")}>
+      <TelegramLoginButton next={next} />
       <GoogleButton next={next} />
       <form onSubmit={submit} className="space-y-3">
         <Field label={t("emailLabel")}><input required type="email" autoComplete="email" className={inputCls} value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></Field>
@@ -215,6 +243,7 @@ export function NamazProfile() {
         </div>
         <Button type="submit">{t("save")}</Button>
       </form>
+      <TelegramCard />
       <div className="flex flex-wrap gap-2 border-t border-gray-200 pt-4 dark:border-slate-700">
         <Link to="/namaz/reset-password" className="btn btn-sm btn-outline">{t("updatePassword")}</Link>
         <Button variant="outline" onClick={signOutAll}>{t("signOutAll")}</Button>

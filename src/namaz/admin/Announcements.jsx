@@ -12,8 +12,8 @@ import { annState, modeColumns, modeOf } from "./adminHelpers";
 import { bn, callAdmin, dhakaTime, fromDhakaInput, toDhakaInput } from "./NotifyAdmin";
 import { FiSend, FiX } from "react-icons/fi";
 
-const CHANNELS = ["in_app", "push", "email"];
-const blank = () => ({ id: null, title_bn: "", body_bn: "", link: "", starts_at: "", ends_at: "", channels: [...CHANNELS], mode: "auto" });
+const CHANNELS = ["in_app", "push", "email", "telegram"];
+const blank = () => ({ id: null, title_bn: "", body_bn: "", link: "", starts_at: "", ends_at: "", channels: ["in_app", "push", "email"], mode: "auto" });
 
 export default function AnnouncementsAdmin() {
   const { supabase, user } = useNamaz();

@@ -31,6 +31,6 @@ jobs:
             exit 1
           fi
       - name: Deploy jamaat-respond (public, signed links)
-        run: supabase functions deploy jamaat-respond rule-action --no-verify-jwt --project-ref "$PROJECT_REF" --yes
+        run: supabase functions deploy jamaat-respond rule-action telegram-webhook telegram-auth --no-verify-jwt --project-ref "$PROJECT_REF" --yes
       - name: Deploy notification functions
-        run: supabase functions deploy notification-scheduler notification-dispatcher notification-test admin-notify device-sync --project-ref "$PROJECT_REF" --yes
+        run: supabase functions deploy notification-scheduler notification-dispatcher notification-test admin-notify device-sync telegram-link telegram-admin --project-ref "$PROJECT_REF" --yes

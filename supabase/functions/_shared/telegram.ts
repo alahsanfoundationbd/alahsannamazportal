@@ -1,0 +1,455 @@
+// Telegram I/O for the Namaz Portal: Bot API calls, planning into the shared
+// queue (called by the existing scheduler), delivery (called by the existing
+// dispatcher) and the webhook's command handling. Pure logic lives in telegramCore.js.
+import * as adhan from "npm:adhan@4.4.3";
+import type { SupabaseClient } from "npm:@supabase/supabase-js@2.49.4";
+import { computeDay, zonedDateString, addDays } from "./prayerCore.js";
+import { jamaatTimesForDay, mosqueForDate, pickMosque } from "./jamaatCore.js";
+import { backoffMinutes } from "./notifyCore.js";
+import { enqueue, healthLog, platformSettings } from "./server.ts";
+import {
+  BOT_COMMANDS, PREF_FIELDS, aboutText, classifyTelegramError, districtLabel, districtsKeyboard, divisionsKeyboard, esc, helpText, lang2,
+  locationKeyOf, parseCallback, parseCommand, parseLinkPayload, pickIslamic, planTelegramAnnouncementJobs, planTelegramJobsForAccount,
+  renderAnnouncement, renderFajr, renderIslamic, renderPrayerMessage, renderSchedule, replyKeyboard, resolveLocation, settingsKeyboard,
+  settingsText, sha256Hex, telegramSkipReason, welcomeText,
+} from "./telegramCore.js";
+
+type Db = SupabaseClient;
+type Row = Record<string, any>;
+
+export const telegramConfigured = () => Boolean(Deno.env.get("TELEGRAM_BOT_TOKEN"));
+const siteBase = () => (Deno.env.get("SITE_URL") || "").replace(/\/$/, "");
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export type TgResult = { ok: boolean; status: number; result?: any; description?: string; retryAfter?: number | null };
+
+/** One Bot API call. The token never leaves the server and is never logged. */
+export async function tgApi(method: string, body: Row = {}, timeoutMs = 10000): Promise<TgResult> {
+  const token = Deno.env.get("TELEGRAM_BOT_TOKEN") || "";
+  if (!token) return { ok: false, status: 0, description: "TELEGRAM_BOT_TOKEN is not set" };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: ctrl.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: Boolean(data?.ok), status: res.status, result: data?.result, description: data?.description, retryAfter: data?.parameters?.retry_after ?? null };
+  } catch (e) {
+    return { ok: false, status: 0, description: `network: ${String((e as Error)?.message || e).slice(0, 200)}` };
+  } finally { clearTimeout(timer); }
+}
+
+export async function telegramSettings(db: Db) {
+  const s = await platformSettings(db);
+  return { all: s, tg: (s.telegram || {}) as Row };
+}
+
+export async function touchState(db: Db, patch: Row) {
+  await db.from("telegram_bot_state").upsert({ id: 1, ...patch, updated_at: new Date().toISOString() }, { onConflict: "id" });
+}
+
+// ---------------------------------------------------------------- per-chat context (location, times, jamaat)
+/** Everything needed to compute a chat's day with the portal's own engine. */
+export async function loadContexts(db: Db, accounts: Row[], all: Row) {
+  const userIds = [...new Set(accounts.map((a) => a.user_id).filter(Boolean))];
+  const today = zonedDateString(new Date(), "Asia/Dhaka");
+  const [{ data: locs }, { data: calc }, { data: jprefs }, { data: mosques }, { data: overrides }, { data: calendar }] = await Promise.all([
+    userIds.length ? db.from("user_locations").select("*").in("user_id", userIds).eq("is_default", true) : Promise.resolve({ data: [] }),
+    userIds.length ? db.from("prayer_settings").select("*").in("user_id", userIds) : Promise.resolve({ data: [] }),
+    userIds.length ? db.from("jamaat_preferences").select("user_id,enabled,mosque_id,custom_times").in("user_id", userIds) : Promise.resolve({ data: [] }),
+    db.from("mosques").select("id,name,jamaat_times,adhan_times,is_default").eq("is_active", true),
+    db.from("prayer_time_overrides").select("*").eq("is_active", true),
+    db.from("mosque_jamaat_calendar").select("mosque_id,jamaat_date,jamaat_times,adhan_times,note").gte("jamaat_date", addDays(today, -1)).lte("jamaat_date", addDays(today, 2)),
+  ]);
+  const defaultLoc = all.default_location || null;
+  const defaultCalc = all.default_calculation || {};
+  return (a: Row) => {
+    const userLoc = a.user_id ? (locs || []).find((l: Row) => l.user_id === a.user_id) || null : null;
+    const location = resolveLocation({ account: a, userLocation: userLoc, defaultLocation: defaultLoc });
+    const cs = { ...defaultCalc, ...((a.user_id && (calc || []).find((c: Row) => c.user_id === a.user_id)) || {}) };
+    const tz = cs.timezone_override || location.timezone || "Asia/Dhaka";
+    const jp = a.user_id ? (jprefs || []).find((j: Row) => j.user_id === a.user_id) || null : null;
+    // Jamaat only for website members (their mosque, or the admin's default mosque, like on the website).
+    const mosque = a.user_id && !(jp && jp.enabled === false) ? pickMosque(jp, mosques || []) : null;
+    const lk = locationKeyOf(location);
+    const dayFor = (date: string) => {
+      const times = computeDay(adhan, { latitude: location.latitude, longitude: location.longitude, date, settings: cs, overrides: overrides || [], timeZone: tz, locationKey: lk });
+      const [y, m, d] = date.split("-").map(Number);
+      const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+      const dayMosque = mosqueForDate(mosque, calendar || [], date);
+      const jamaat = dayMosque ? jamaatTimesForDay({ times, date, timeZone: tz, weekday, custom: jp?.custom_times || {}, mosque: dayMosque }) : {};
+      return { times, jamaat, weekday };
+    };
+    return { location, tz, dayFor, mosqueName: mosque?.name || "", hijriOffset: Number(cs.hijri_offset_days) || 0 };
+  };
+}
+
+async function activeAccounts(db: Db) {
+  const out: Row[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await db.from("telegram_accounts").select("*").eq("is_active", true).is("blocked_at", null).order("id").range(from, from + 999);
+    if (error) throw error;
+    out.push(...(data || []));
+    if (!data || data.length < 1000) break;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- planning (from the existing scheduler)
+export async function planTelegramJobs(db: Db, { now = new Date(), lookaheadHours = 6 } = {}) {
+  const { all, tg } = await telegramSettings(db);
+  if (tg.enabled === false || all.notifications_global?.paused) return { planned: 0, inserted: 0 };
+  const accounts = await activeAccounts(db);
+  if (!accounts.length) return { planned: 0, inserted: 0 };
+  const ctxFor = await loadContexts(db, accounts, all);
+  const rows: Row[] = [];
+  for (const a of accounts) {
+    const c = ctxFor(a);
+    rows.push(...planTelegramJobsForAccount({ account: a, settings: tg, location: c.location, tz: c.tz, dayFor: c.dayFor, now, lookaheadHours }));
+  }
+  const inserted = await enqueue(db, rows);
+  return { planned: rows.length, inserted, accounts: accounts.length };
+}
+
+/** Telegram copies of an announcement whose channels include "telegram" (called when it is due). */
+export async function planTelegramAnnouncement(db: Db, announcement: Row, now = new Date()) {
+  if (!(announcement.channels || []).includes("telegram")) return 0;
+  const { tg } = await telegramSettings(db);
+  const accounts = await activeAccounts(db);
+  return await enqueue(db, planTelegramAnnouncementJobs({ accounts, announcement, now, settings: tg }));
+}
+
+// ---------------------------------------------------------------- delivery (from the existing dispatcher)
+/** Telegram allows ~30 messages/second; keep well under it, and one message per chat per second. */
+const MIN_GAP_MS = 40;
+const PER_RUN_LIMIT = 200;
+
+export async function deliverTelegramJobs(db: Db, jobs: Row[]) {
+  const counts: Record<string, number> = { processed: 0, sent: 0, failed: 0, skipped: 0, retry: 0 };
+  if (!jobs.length) return counts;
+  // Over the per-run budget: hand the rest back to the queue untouched (the next worker takes them).
+  const sorted = [...jobs].sort((a, b) => new Date(a.scheduled_at).getTime() - new Date(b.scheduled_at).getTime());
+  const mine = sorted.slice(0, PER_RUN_LIMIT), later = sorted.slice(PER_RUN_LIMIT);
+  for (const j of later) {
+    await db.from("notification_jobs").update({ status: "pending", locked_at: null, attempts: Math.max(0, (j.attempts || 1) - 1) }).eq("id", j.id).eq("status", "processing");
+  }
+  const { all, tg } = await telegramSettings(db);
+  const ids = [...new Set(mine.map((j) => j.payload?.telegram_account_id).filter(Boolean))];
+  const { data: accRows } = ids.length ? await db.from("telegram_accounts").select("*").in("id", ids) : { data: [] };
+  const accounts = new Map((accRows || []).map((a: Row) => [a.id, a]));
+  const ctxFor = await loadContexts(db, accRows || [], all);
+  // Prayers already marked as prayed on the website stop their Telegram copy.
+  const pj = mine.filter((j) => j.kind === "telegram_prayer" && j.user_id);
+  const { data: tracked } = pj.length
+    ? await db.from("prayer_tracking").select("user_id,prayer_date,prayer,status").in("user_id", [...new Set(pj.map((j) => j.user_id))])
+      .in("prayer_date", [...new Set(pj.map((j) => j.payload?.date))]).in("status", ["on_time", "late", "qada", "jamaat"])
+    : { data: [] };
+  const prayed = new Set((tracked || []).map((t: Row) => `${t.user_id}|${t.prayer_date}|${t.prayer}`));
+  const site = siteBase();
+  const lastChat = new Map<number, number>();
+  let lastSend = 0, lastOkAt: string | null = null, lastErr: string | null = null;
+
+  for (const job of mine) {
+    const wait = new Date(job.scheduled_at).getTime() - Date.now();
+    if (wait > 0) await sleep(Math.min(wait, 14000));
+    const account = accounts.get(job.payload?.telegram_account_id) as Row;
+    const p = job.payload || {};
+    const reason = telegramSkipReason(job, { account, settings: tg, now: new Date(), prayed: prayed.has(`${job.user_id}|${p.date}|${p.prayer}`) });
+    let update: Row, log: Row;
+    if (reason) {
+      update = { status: "skipped", last_error: reason, locked_at: null };
+      log = { status: "skipped", provider: "telegram", error: reason };
+    } else {
+      const msg = renderTelegramJob(job, account, ctxFor(account), tg, site);
+      // Pace: global gap, and at least a second between two messages to the same chat.
+      const gap = Math.max(0, lastSend + MIN_GAP_MS - Date.now(), (lastChat.get(account.chat_id) || 0) + 1000 - Date.now());
+      if (gap) await sleep(gap);
+      lastSend = Date.now(); lastChat.set(account.chat_id, lastSend);
+      const r = await tgApi("sendMessage", { chat_id: account.chat_id, text: msg.text, parse_mode: "HTML", disable_web_page_preview: true, ...(msg.markup ? { reply_markup: msg.markup } : {}) });
+      if (r.ok) {
+        update = { status: "sent", sent_at: new Date().toISOString(), last_error: null, locked_at: null };
+        log = { status: "sent", provider: "telegram", provider_message_id: String(r.result?.message_id ?? ""), provider_status: r.status, provider_response: { telegram_account_id: account.id, latency_ms: Date.now() - new Date(job.scheduled_at).getTime() } };
+        lastOkAt = new Date().toISOString();
+        await db.from("telegram_accounts").update({ last_success_at: lastOkAt, failure_count: 0 }).eq("id", account.id);
+      } else {
+        const c = classifyTelegramError({ status: r.status, description: r.description, retryAfter: r.retryAfter });
+        const error = `${r.status || "network"}: ${String(r.description || "error").slice(0, 300)}`;
+        lastErr = error;
+        if (c.gone) {
+          await db.from("telegram_accounts").update({ blocked_at: new Date().toISOString(), failure_count: (account.failure_count || 0) + 1 }).eq("id", account.id);
+        } else {
+          await db.from("telegram_accounts").update({ failure_count: (account.failure_count || 0) + 1 }).eq("id", account.id);
+        }
+        if (c.defer) {
+          // Rate limited: wait the time Telegram asks, without using up an attempt.
+          update = { status: "retry", last_error: error, locked_at: null, next_attempt_at: new Date(Date.now() + c.defer * 1000).toISOString(), attempts: Math.max(0, (job.attempts || 1) - 1) };
+        } else if (c.permanent || (job.attempts || 1) >= (job.max_attempts || 4)) {
+          update = { status: "failed", last_error: error, locked_at: null };
+        } else {
+          update = { status: "retry", last_error: error, locked_at: null, next_attempt_at: new Date(Date.now() + backoffMinutes(job.attempts || 1) * 60000).toISOString() };
+        }
+        log = { status: update.status === "failed" ? "failed" : "retry", provider: "telegram", provider_status: r.status || null, error, provider_response: { telegram_account_id: account.id, permanent: Boolean(c.permanent), blocked: Boolean(c.gone) } };
+        if (c.defer) await sleep(Math.min(c.defer * 1000, 3000));
+      }
+    }
+    await db.from("notification_jobs").update(update).eq("id", job.id);
+    await db.from("notification_logs").insert({ job_id: job.id, user_id: job.user_id || null, channel: "telegram", attempt: job.attempts || 1, ...log });
+    counts.processed++; counts[update.status] = (counts[update.status] || 0) + 1;
+  }
+  const patch: Row = { last_api_ok_at: lastOkAt || undefined, last_message_at: lastOkAt || undefined };
+  if (lastErr) { patch.last_error = lastErr; patch.last_error_at = new Date().toISOString(); }
+  if (lastOkAt || lastErr) await touchState(db, Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)));
+  if (counts.failed) await healthLog(db, "telegram", "warning", `${counts.failed} Telegram message(s) failed`, counts);
+  return counts;
+}
+
+/** Text and buttons for one queued Telegram job. */
+export function renderTelegramJob(job: Row, account: Row, ctx: Row, tg: Row, site: string) {
+  const p = job.payload || {};
+  const l = lang2(account.language);
+  const web = site ? [{ text: l === "en" ? "🌐 Open website" : "🌐 ওয়েবসাইট খুলুন", url: `${site}/namaz` }] : [];
+  if (job.kind === "telegram_prayer") {
+    const text = renderPrayerMessage({ prayer: p.prayer, waqtAt: new Date(p.prayer_time), jamaatAt: p.jamaat_time ? new Date(p.jamaat_time) : null,
+      location: p.location || ctx.location?.label || "", tz: p.timezone || ctx.tz, lang: l, templates: tg.templates || {}, isJumuah: Boolean(p.jumuah) });
+    const row1 = account.user_id ? [{ text: l === "en" ? "✅ I prayed" : "✅ নামাজ পড়েছি", callback_data: `p:${p.date}:${p.prayer}` }] : [];
+    return { text, markup: { inline_keyboard: [[...row1, { text: l === "en" ? "🕌 Today's times" : "🕌 আজকের সময়", callback_data: "today" }], ...(web.length ? [web] : [])] } };
+  }
+  if (job.kind === "telegram_daily") {
+    const { times, jamaat } = ctx.dayFor(p.date);
+    const title = l === "en" ? "🌄 <b>Good morning — today's prayer times</b>" : "🌄 <b>শুভ সকাল — আজকের নামাজের সময়সূচি</b>";
+    return { text: renderSchedule({ times, date: p.date, tz: ctx.tz, lang: l, location: ctx.location?.label || "", jamaat, now: new Date(job.scheduled_at), hijriOffset: ctx.hijriOffset, title }), markup: web.length ? { inline_keyboard: [web] } : null };
+  }
+  if (job.kind === "telegram_islamic") {
+    const type = account.dua_enabled && account.hadith_enabled ? "any" : account.dua_enabled ? "dua" : "hadith";
+    return { text: renderIslamic(pickIslamic(p.date, type), l), markup: null };
+  }
+  if (job.kind === "telegram_announcement" || job.kind === "telegram_system") {
+    const link = p.link ? (String(p.link).startsWith("/") ? `${site}${p.link}` : String(p.link)) : "";
+    return { text: renderAnnouncement({ title: p.title, body: p.body, lang: l, link }), markup: web.length ? { inline_keyboard: [web] } : null };
+  }
+  // telegram_test
+  return { text: l === "en"
+    ? `✅ <b>Test message</b>\n\nYour Telegram is connected to <b>Al Ahsan Namaz</b>. Prayer-time messages will arrive here.\n\n<b>AL AHSAN NAMAZ</b>`
+    : `✅ <b>পরীক্ষামূলক বার্তা</b>\n\nআপনার Telegram <b>আল আহসান নামাজ</b>-এর সাথে সংযুক্ত। নামাজের সময়ের বার্তা এখানেই আসবে।\n\n<b>AL AHSAN NAMAZ</b>`, markup: null };
+}
+
+// ---------------------------------------------------------------- webhook handling
+const reply = (chat: number, text: string, extra: Row = {}) => tgApi("sendMessage", { chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true, ...extra });
+
+async function upsertChat(db: Db, from: Row, chat: Row) {
+  const { data: existing } = await db.from("telegram_accounts").select("*").eq("telegram_user_id", from.id).maybeSingle();
+  const base = { chat_id: chat.id, username: from.username || null, first_name: from.first_name || null, last_name: from.last_name || null, last_interaction_at: new Date().toISOString() };
+  if (existing) {
+    const { data } = await db.from("telegram_accounts").update(base).eq("id", existing.id).select("*").single();
+    return { account: data || { ...existing, ...base }, created: false };
+  }
+  const language = String(from.language_code || "").startsWith("en") ? "en" : "bn";
+  const { data, error } = await db.from("telegram_accounts").insert({ telegram_user_id: from.id, ...base, language, is_active: true, consent_at: new Date().toISOString() }).select("*").single();
+  if (error) {
+    // Two updates at once: the other one created it.
+    const { data: again } = await db.from("telegram_accounts").select("*").eq("telegram_user_id", from.id).single();
+    return { account: again, created: false };
+  }
+  return { account: data, created: true };
+}
+
+async function todayFor(db: Db, account: Row, all: Row) {
+  const ctx = (await loadContexts(db, [account], all))(account);
+  const date = zonedDateString(new Date(), ctx.tz);
+  return { ctx, date, ...ctx.dayFor(date) };
+}
+
+async function defaultPlace(db: Db, account: Row, all: Row) {
+  const ctx = (await loadContexts(db, [account], all))(account);
+  return ctx.location?.label || "";
+}
+
+/** Handle one Telegram update (already de-duplicated by the caller). */
+export async function handleUpdate(db: Db, update: Row) {
+  const { all, tg } = await telegramSettings(db);
+  const site = siteBase();
+  const me = (await db.from("telegram_bot_state").select("bot_username").eq("id", 1).maybeSingle()).data?.bot_username || "";
+
+  if (update.callback_query) {
+    const q = update.callback_query;
+    const chat = q.message?.chat;
+    if (!chat || chat.type !== "private") { await tgApi("answerCallbackQuery", { callback_query_id: q.id }); return "callback:ignored"; }
+    const { account } = await upsertChat(db, q.from, chat);
+    const l = lang2(account.language);
+    const act = parseCallback(q.data);
+    const edit = async (text: string, markup: Row | null) => {
+      await tgApi("editMessageText", { chat_id: chat.id, message_id: q.message.message_id, text, parse_mode: "HTML", disable_web_page_preview: true, ...(markup ? { reply_markup: markup } : {}) });
+    };
+    let toast = "";
+    if (!act) toast = l === "en" ? "This button has expired." : "এই বোতামটি আর কাজ করে না।";
+    else if (act.action === "toggle") {
+      const { data } = await db.from("telegram_accounts").update({ [act.field]: !account[act.field] }).eq("id", account.id).select("*").single();
+      await edit(settingsText(data, l, { defaultPlace: await defaultPlace(db, data, all) }), settingsKeyboard(data, l));
+      toast = l === "en" ? "Saved" : "সংরক্ষণ হয়েছে";
+    } else if (act.action === "all") {
+      const patch = Object.fromEntries(PREF_FIELDS.map((f) => [f, act.on]));
+      const { data } = await db.from("telegram_accounts").update({ ...patch, is_active: true, stopped_at: null }).eq("id", account.id).select("*").single();
+      await edit(settingsText(data, l, { defaultPlace: await defaultPlace(db, data, all) }), settingsKeyboard(data, l));
+      toast = act.on ? (l === "en" ? "All on" : "সব চালু") : (l === "en" ? "All off" : "সব বন্ধ");
+    } else if (act.action === "lang") {
+      const { data } = await db.from("telegram_accounts").update({ language: act.lang }).eq("id", account.id).select("*").single();
+      await edit(settingsText(data, act.lang, { defaultPlace: await defaultPlace(db, data, all) }), settingsKeyboard(data, act.lang));
+      await reply(chat.id, act.lang === "en" ? "Language: English ✅" : "ভাষা: বাংলা ✅", { reply_markup: replyKeyboard(act.lang) });
+    } else if (act.action === "divisions") {
+      await edit(l === "en" ? "📍 <b>Choose your division</b>" : "📍 <b>আপনার বিভাগ বেছে নিন</b>", divisionsKeyboard(l));
+    } else if (act.action === "districts") {
+      await edit(l === "en" ? "📍 <b>Choose your district</b>" : "📍 <b>আপনার জেলা বেছে নিন</b>", districtsKeyboard(act.division, l));
+    } else if (act.action === "district") {
+      const { data } = await db.from("telegram_accounts").update({ district: act.district }).eq("id", account.id).select("*").single();
+      await edit(settingsText(data, l, { defaultPlace: await defaultPlace(db, data, all) }), settingsKeyboard(data, l));
+      toast = `📍 ${districtLabel(act.district, l)}`;
+    } else if (act.action === "settings") {
+      await edit(settingsText(account, l, { defaultPlace: await defaultPlace(db, account, all) }), settingsKeyboard(account, l));
+    } else if (act.action === "today") {
+      const t = await todayFor(db, account, all);
+      await reply(chat.id, renderSchedule({ times: t.times, date: t.date, tz: t.ctx.tz, lang: l, location: t.ctx.location?.label || "", jamaat: t.jamaat, hijriOffset: t.ctx.hijriOffset }));
+    } else if (act.action === "prayed") {
+      if (!account.user_id) toast = l === "en" ? "Connect your website account (/connect) to keep a record." : "হিসাব রাখতে ওয়েবসাইটের অ্যাকাউন্ট যুক্ত করুন (/connect)।";
+      else {
+        await db.from("prayer_tracking").upsert({ user_id: account.user_id, prayer_date: act.date, prayer: act.prayer, status: "on_time" }, { onConflict: "user_id,prayer_date,prayer", ignoreDuplicates: true });
+        toast = l === "en" ? "Recorded. May Allah accept it." : "লিখে রাখা হলো। আল্লাহ কবুল করুন।";
+      }
+    }
+    await tgApi("answerCallbackQuery", { callback_query_id: q.id, ...(toast ? { text: toast } : {}) });
+    return `callback:${act?.action || "unknown"}`;
+  }
+
+  const msg = update.message;
+  if (!msg?.from || !msg.chat) return "ignored";
+  if (msg.chat.type !== "private") {
+    if (String(msg.text || "").startsWith("/")) await reply(msg.chat.id, "এই বট শুধু ব্যক্তিগত চ্যাটে কাজ করে। / This bot works in private chats only.");
+    return "group:ignored";
+  }
+  if (msg.from.is_bot) return "bot:ignored";
+  const { account: acc0, created } = await upsertChat(db, msg.from, msg.chat);
+  let account = acc0;
+  const parsed = parseCommand(msg.text, me);
+  const l = lang2(account.language);
+  const kb = { reply_markup: replyKeyboard(l) };
+  if (!parsed) {
+    await reply(msg.chat.id, l === "en" ? "Please use the buttons below or /help." : "নিচের বোতাম অথবা /help ব্যবহার করুন।", kb);
+    return "text";
+  }
+  const name = msg.from.first_name || "";
+  switch (parsed.cmd) {
+    case "start": {
+      const token = parseLinkPayload(parsed.arg);
+      // Back after /stop or a block: messages start again (fresh consent).
+      if (!account.is_active || account.blocked_at) {
+        const { data } = await db.from("telegram_accounts").update({ is_active: true, blocked_at: null, stopped_at: null, consent_at: new Date().toISOString() }).eq("id", account.id).select("*").single();
+        account = data || account;
+      }
+      if (token) {
+        const hash = await sha256Hex(token);
+        const { data: r } = await db.rpc("telegram_consume_link_token", { _hash: hash, _tg_user: msg.from.id, _chat: msg.chat.id, _username: msg.from.username || null, _first: msg.from.first_name || null, _last: msg.from.last_name || null });
+        if (r?.ok) {
+          await reply(msg.chat.id, l === "en"
+            ? `✅ <b>Connected successfully.</b>\n\nThis Telegram is now linked to your Al Ahsan Namaz account${r.member_id ? ` (ID <b>${esc(r.member_id)}</b>)` : ""}. Prayer-time messages follow your website location and mosque.\n\n/settings — choose what you receive.`
+            : `✅ <b>সফলভাবে সংযুক্ত হয়েছে।</b>\n\nএই Telegram এখন আপনার আল আহসান নামাজ অ্যাকাউন্টের সাথে যুক্ত${r.member_id ? ` (আইডি <b>${esc(r.member_id)}</b>)` : ""}। নামাজের বার্তা ওয়েবসাইটের এলাকা ও মসজিদ অনুযায়ী আসবে।\n\n/settings — কী কী পাবেন বেছে নিন।`, kb);
+          return "start:linked";
+        }
+        const why: Record<string, [string, string]> = {
+          used: ["এই সংযোগ লিংক আগেই ব্যবহার হয়েছে। ওয়েবসাইট থেকে নতুন লিংক নিন।", "This connection link was already used. Get a new one on the website."],
+          expired: ["সংযোগ লিংকের মেয়াদ শেষ (১০ মিনিট)। ওয়েবসাইট থেকে আবার চেষ্টা করুন।", "The connection link expired (10 minutes). Please try again on the website."],
+          invalid: ["সংযোগ লিংকটি সঠিক নয়। ওয়েবসাইট থেকে আবার চেষ্টা করুন।", "The connection link is not valid. Please try again on the website."],
+          telegram_linked_elsewhere: ["এই Telegram অন্য একটি অ্যাকাউন্টের সাথে যুক্ত। আগে সেখান থেকে বিচ্ছিন্ন করুন।", "This Telegram is linked to another account. Disconnect it there first."],
+        };
+        const [bn, en] = why[r?.reason] || why.invalid;
+        await reply(msg.chat.id, `⚠️ ${l === "en" ? en : bn}`, kb);
+        return `start:link_${r?.reason || "error"}`;
+      }
+      await reply(msg.chat.id, welcomeText({ lang: l, name, custom: l === "en" ? tg.welcome_en : tg.welcome_bn }), kb);
+      return created ? "start:new" : "start";
+    }
+    case "help": await reply(msg.chat.id, helpText(l), kb); return "help";
+    case "about": await reply(msg.chat.id, aboutText(l, site), kb); return "about";
+    case "today": case "namaz": {
+      const t = await todayFor(db, account, all);
+      await reply(msg.chat.id, renderSchedule({ times: t.times, date: t.date, tz: t.ctx.tz, lang: l, location: t.ctx.location?.label || "", jamaat: t.jamaat, hijriOffset: t.ctx.hijriOffset,
+        title: parsed.cmd === "namaz" ? (l === "en" ? "📅 <b>Five-prayer schedule</b>" : "📅 <b>পাঁচ ওয়াক্তের সময়সূচি</b>") : null }), kb);
+      return parsed.cmd;
+    }
+    case "fajr": {
+      const t = await todayFor(db, account, all);
+      await reply(msg.chat.id, renderFajr({ times: t.times, tz: t.ctx.tz, lang: l, location: t.ctx.location?.label || "", jamaatAt: t.jamaat?.fajr || null }), kb);
+      return "fajr";
+    }
+    case "settings": {
+      await reply(msg.chat.id, settingsText(account, l, { defaultPlace: await defaultPlace(db, account, all) }), { reply_markup: settingsKeyboard(account, l) });
+      return "settings";
+    }
+    case "lang": {
+      const next = parsed.raw === "english" ? "en" : parsed.raw === "bangla" ? "bn" : l === "en" ? "bn" : "en";
+      await db.from("telegram_accounts").update({ language: next }).eq("id", account.id);
+      await reply(msg.chat.id, next === "en" ? "Language: English ✅" : "ভাষা: বাংলা ✅", { reply_markup: replyKeyboard(next) });
+      return "lang";
+    }
+    case "stop": {
+      await db.from("telegram_accounts").update({ is_active: false, stopped_at: new Date().toISOString() }).eq("id", account.id);
+      await db.from("notification_jobs").update({ status: "cancelled", last_error: "ব্যবহারকারী /stop দিয়েছেন" })
+        .eq("channel", "telegram").in("status", ["pending", "retry"]).eq("payload->>telegram_account_id", account.id);
+      await reply(msg.chat.id, l === "en" ? "⏸️ All messages are stopped. Send /start any time to turn them on again." : "⏸️ সব বার্তা বন্ধ করা হলো। আবার চালু করতে যেকোনো সময় /start পাঠান।", kb);
+      return "stop";
+    }
+    case "connect": case "account": {
+      if (account.user_id) {
+        const { data: p } = await db.from("profiles").select("member_id,full_name").eq("id", account.user_id).maybeSingle();
+        await reply(msg.chat.id, l === "en"
+          ? `👤 <b>My account</b>\n\nConnected to <b>${esc(p?.full_name || "your account")}</b>${p?.member_id ? ` · ID <b>${esc(p.member_id)}</b>` : ""}.\nTo disconnect, open your profile on the website.`
+          : `👤 <b>আমার অ্যাকাউন্ট</b>\n\n<b>${esc(p?.full_name || "আপনার অ্যাকাউন্ট")}</b>-এর সাথে যুক্ত${p?.member_id ? ` · আইডি <b>${esc(p.member_id)}</b>` : ""}।\nবিচ্ছিন্ন করতে ওয়েবসাইটে প্রোফাইল খুলুন।`,
+          site ? { reply_markup: { inline_keyboard: [[{ text: l === "en" ? "Open my profile" : "আমার প্রোফাইল", url: `${site}/namaz/profile#telegram` }]] } } : kb);
+        return "account:linked";
+      }
+      // Never accept a member ID typed here: linking needs the signed-in website and a one-time link.
+      await reply(msg.chat.id, l === "en"
+        ? `🔗 <b>Connect your website account</b>\n\n1. Sign in on the Al Ahsan Namaz website.\n2. Open Profile → <b>Connect Telegram</b>.\n3. Press Start when Telegram opens.\n\nFor your safety the bot never asks for your ID or password.`
+        : `🔗 <b>ওয়েবসাইটের অ্যাকাউন্ট যুক্ত করুন</b>\n\n১. আল আহসান নামাজ ওয়েবসাইটে লগইন করুন।\n২. প্রোফাইল → <b>Telegram যুক্ত করুন</b> চাপুন।\n৩. Telegram খুললে Start চাপুন।\n\nআপনার নিরাপত্তার জন্য বট কখনো আইডি বা পাসওয়ার্ড চায় না।`,
+        site ? { reply_markup: { inline_keyboard: [[{ text: l === "en" ? "Open the website" : "ওয়েবসাইট খুলুন", url: `${site}/namaz/profile#telegram` }]] } } : kb);
+      return "account:unlinked";
+    }
+    case "islamic": {
+      const date = zonedDateString(new Date(), "Asia/Dhaka");
+      await reply(msg.chat.id, renderIslamic(pickIslamic(date, "any", Math.floor(Date.now() / 3600000)), l), kb);
+      return "islamic";
+    }
+    case "website": {
+      await reply(msg.chat.id, l === "en" ? "🌐 Al Ahsan Namaz website" : "🌐 আল আহসান নামাজ ওয়েবসাইট",
+        site ? { reply_markup: { inline_keyboard: [[{ text: l === "en" ? "Open website" : "ওয়েবসাইট খুলুন", url: `${site}/namaz` }]] } } : kb);
+      return "website";
+    }
+    default:
+      await reply(msg.chat.id, helpText(l), kb);
+      return "unknown";
+  }
+}
+
+/** setWebhook + command menu. The URL is this project's telegram-webhook function. */
+export async function registerWebhook(db: Db) {
+  const secret = Deno.env.get("TELEGRAM_WEBHOOK_SECRET") || "";
+  if (secret.length < 24) return { ok: false, error: "TELEGRAM_WEBHOOK_SECRET missing" };
+  const url = `${(Deno.env.get("SUPABASE_URL") || "").replace(/\/$/, "")}/functions/v1/telegram-webhook`;
+  const r = await tgApi("setWebhook", { url, secret_token: secret, allowed_updates: ["message", "callback_query"], max_connections: 20 });
+  if (!r.ok) return { ok: false, error: r.description || `HTTP ${r.status}` };
+  await tgApi("setMyCommands", { commands: BOT_COMMANDS.bn.map(([command, description]) => ({ command, description })) });
+  await tgApi("setMyCommands", { commands: BOT_COMMANDS.en.map(([command, description]) => ({ command, description })), language_code: "en" });
+  await tgApi("setMyDescription", { description: "আল আহসান নামাজ — পাঁচ ওয়াক্ত নামাজের বিনামূল্যে নোটিফিকেশন, আজকের সময়সূচি ও ইসলামিক বার্তা। Al Ahsan Namaz: free five-prayer reminders." });
+  await tgApi("setMyShortDescription", { short_description: "পাঁচ ওয়াক্ত নামাজের বিনামূল্যে নোটিফিকেশন · Free prayer reminders" });
+  await touchState(db, { webhook_url: url, last_api_ok_at: new Date().toISOString() });
+  return { ok: true, url };
+}
+
+export async function botIdentity(db: Db) {
+  const r = await tgApi("getMe");
+  if (r.ok) {
+    await touchState(db, { bot_id: r.result.id, bot_username: r.result.username, bot_name: r.result.first_name, last_api_ok_at: new Date().toISOString() });
+    return { ok: true, id: r.result.id, username: r.result.username, name: r.result.first_name };
+  }
+  await touchState(db, { last_error: `getMe: ${r.description || r.status}`, last_error_at: new Date().toISOString() });
+  return { ok: false, error: r.description || `HTTP ${r.status}` };
+}
