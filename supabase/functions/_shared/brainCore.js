@@ -20,9 +20,9 @@ import { waqtEnd } from "./ruleCore.js";
 
 export const BRAIN_PRAYERS = ["fajr", "dhuhr", "asr", "maghrib", "isha"];
 /** Every job kind the brain plans. */
-export const BRAIN_KINDS = ["brain_step", "brain_ask", "brain_last_call", "brain_missed", "brain_report"];
+export const BRAIN_KINDS = ["brain_step", "brain_ask", "brain_last_call", "brain_missed", "brain_report", "brain_custom", "brain_nasihat"];
 /** Kinds that stop once the prayer is marked prayed (or answered). */
-export const BRAIN_PRAYER_KINDS = ["brain_step", "brain_ask", "brain_last_call", "brain_missed"];
+export const BRAIN_PRAYER_KINDS = ["brain_step", "brain_ask", "brain_last_call", "brain_missed", "brain_custom"];
 export const BRAIN_STAGES = ["approach", "start", "prepare", "adhan", "remind", "urgent", "jamaat"];
 export const USER_MODES = ["normal", "sleep", "travel", "sick"];
 export const QUIET_LEVELS = ["reduce", "mute"];
@@ -302,6 +302,7 @@ const STAGE_TEXT = {
     last_call: ["{prayer}-এর ওয়াক্ত শেষ হয়ে আসছে", "আর প্রায় {left_waqt} মিনিট বাকি। এখনো না পড়ে থাকলে এখনই আদায় করে নিন।"],
     missed: ["{prayer} হয়তো ছুটে গেছে", "চিন্তা করবেন না, এখনই কাজা আদায় করে নিন। পরের ওয়াক্তে আবার নতুন করে শুরু করি, ইনশাআল্লাহ।"],
     travel: "সফরে আছেন: {prayer} কসর (২ রাকাত) আদায় করবেন।",
+    nasihat: ["আজকের নসিহত ({step}/{total})", ""],
     jamaat_line: " জামাত {jamaat_time}-এ।",
     place_line: " {place}-এ",
   },
@@ -317,6 +318,7 @@ const STAGE_TEXT = {
     last_call: ["{prayer} time is ending", "About {left_waqt} minutes left. If you haven't prayed yet, pray now."],
     missed: ["{prayer} may have been missed", "Don't worry, make it up (qada) now. We start fresh at the next prayer, in sha Allah."],
     travel: "Travelling: pray {prayer} as qasr (2 rak'ah).",
+    nasihat: ["Today's reminder ({step}/{total})", ""],
     jamaat_line: " Jamaat at {jamaat_time}.",
     place_line: " at {place}",
   },
@@ -324,18 +326,71 @@ const STAGE_TEXT = {
 
 const BN_DIGITS = "০১২৩৪৫৬৭৮৯";
 const num = (n, lang) => (lang === "en" ? String(n) : String(n).replace(/\d/g, (d) => BN_DIGITS[Number(d)]));
-const fill = (s, v) => String(s || "").replace(/\{(\w+)\}/g, (_, k) => (v[k] ?? ""));
+/** {key} placeholders; keys may be Bangla ({ওয়াক্ত}, {সময়}, {মিনিট}). Unknown keys stay as written. */
+// Keys are compared in NFC, so "য়" typed either way on a phone keyboard matches.
+const fill = (s, v) => {
+  const nv = {};
+  for (const [k, x] of Object.entries(v || {})) nv[k.normalize("NFC")] = x;
+  return String(s || "").replace(/\{\{?([^{}\s]{1,30})\}?\}/g, (all, k) => { const key = k.normalize("NFC"); return key in nv ? (nv[key] ?? "") : all; });
+};
+
+// ---------- the admin's message list (message_catalog) ----------
+/** Catalog slugs of the brain's built-in texts, in the order the admin list shows them. */
+export const CATALOG_STAGES = ["approach", "start", "prepare", "adhan", "remind", "urgent", "jamaat", "ask", "last_call", "missed", "nasihat"];
+/** Daily nasihat defaults: 10 a day, 06:00 then every 90 minutes (Asia/Dhaka). */
+export const NASIHAT_DEFAULT = { repeat_count: 10, fixed_time: "06:00", repeat_interval_minutes: 90 };
+export const CATALOG_ANCHORS = ["waqt", "adhan", "jamaat", "waqt_end", "fixed"];
+/** Placeholders every message text may use (shown in the admin list). */
+export const PLACEHOLDERS = {
+  bn: [["{ওয়াক্ত}", "নামাজের নাম"], ["{সময়}", "জামাত/ওয়াক্তের সময়"], ["{মিনিট}", "কত মিনিট বাকি"], ["{মসজিদ}", "মসজিদের নাম"]],
+  en: [["{waqt}", "prayer name"], ["{time}", "jamaat / waqt time"], ["{minutes}", "minutes left"], ["{mosque}", "mosque name"]],
+};
+/** Built-in text of a stage ([title, body]) in a language. */
+export const defaultStageText = (stage, lang = "bn") => {
+  const t = STAGE_TEXT[lang === "en" ? "en" : "bn"][stage];
+  return Array.isArray(t) ? t : null;
+};
+
+/**
+ * Which text a stage uses for one prayer, from the admin's catalog rows.
+ * Returns { off: true } when the admin turned the stage off, a row when one fits
+ * (prayer-specific rows first; several fitting rows rotate by `seed`), or null
+ * for the built-in text (no catalog, or the row was deleted).
+ */
+export function catalogText(catalog, stage, prayer, seed = "") {
+  if (!Array.isArray(catalog) || !catalog.length) return null;
+  const rows = catalog.filter((r) => r && r.kind !== "custom" && (r.stage || r.kind) === stage);
+  // Once the list is set up (built-in rows saved), a stage the admin deleted is off.
+  if (!rows.length) return catalog.some((r) => r && r.is_system) ? { off: true } : null;
+  const active = rows.filter((r) => r.is_active !== false);
+  const own = active.filter((r) => r.prayer && r.prayer === prayer);
+  const general = active.filter((r) => !r.prayer);
+  const pool = own.length ? own : general;
+  if (!pool.length) {
+    // Every fitting row is off: the stage is off for this prayer.
+    const relevant = rows.filter((r) => !r.prayer || r.prayer === prayer);
+    return relevant.length ? { off: true } : null;
+  }
+  return pool[hash(`${seed}|${stage}|${prayer}`) % pool.length];
+}
+
+/** Is a stage switched off for a prayer in the catalog? */
+export const stageOff = (catalog, stage, prayer) => Boolean(catalogText(catalog, stage, prayer)?.off);
 
 /**
  * Title and body for a brain message. The body is the stage line, then the
  * library text (ayah / hadith / nasihat) with its source, then the qasr note
  * in travel mode. No emoji: the same calm tone as the emails and the portal.
+ * @param {any} [payload]
+ * @param {any} [content]
+ * @param {any[] | null} [catalog]
  */
-export function renderBrainMessage(payload = {}, content = null) {
+export function renderBrainMessage(payload = {}, content = null, catalog = null) {
   const p = payload || {};
   const lang = p.language === "en" ? "en" : "bn";
   const T = STAGE_TEXT[lang];
-  const stage = p.kind === "brain_step" ? p.stage : String(p.kind || "").replace(/^brain_/, "");
+  const stage = p.kind === "brain_step" ? p.stage : p.kind === "brain_custom" ? "custom" : String(p.kind || "").replace(/^brain_/, "");
+  const lang0 = p.language === "en" ? "en" : "bn";
   const tz = p.timezone || "Asia/Dhaka";
   const locale = lang === "en" ? "en-GB" : "bn-BD";
   const at = p.at ? new Date(p.at) : null;
@@ -348,10 +403,24 @@ export function renderBrainMessage(payload = {}, content = null) {
     left_waqt: num(mins(p.waqt_end), lang),
     jamaat_time: p.jamaat_at ? formatClock(new Date(p.jamaat_at), tz, locale) : "",
     place: p.place || "",
+    step: num(p.step || 1, lang0),
+    total: num(p.total || 1, lang0),
   };
   v.jamaat_line = p.jamaat_at ? fill(T.jamaat_line, v) : "";
   v.place_line = p.place ? fill(T.place_line, v) : "";
-  const [t, b] = T[stage] || T.start;
+  // The admin's short placeholders: {ওয়াক্ত} {সময়} {মিনিট} {মসজিদ} (and the English ones).
+  const minutesFor = stage === "approach" ? v.until_waqt : stage === "last_call" ? v.left_waqt
+    : p.jamaat_at ? v.left : p.waqt_end ? v.left_waqt : v.until_waqt;
+  const timeIso = p.jamaat_at || p.waqt_at || p.at;
+  const clockText = timeIso ? formatClock(new Date(timeIso), tz, locale) : "";
+  Object.assign(v, { "ওয়াক্ত": prayerName, "সময়": clockText, "মিনিট": minutesFor, "মসজিদ": v.place, waqt: prayerName, time: clockText, minutes: minutesFor, mosque: v.place });
+  // Text: the admin's catalog row (custom message, or a stage text they edited), else the built-in one.
+  let row = null;
+  if (stage === "custom") row = (catalog || []).find((r) => r && r.id === p.catalog_id) || null;
+  else if (p.catalog_id) row = (catalog || []).find((r) => r && r.id === p.catalog_id) || null;
+  if (!row && stage !== "custom") { const c = catalogText(catalog, stage, stage === "nasihat" ? null : p.prayer, `${p.date}|${p.step || 0}`); if (c && !c.off) row = c; }
+  const fromRow = row ? [(lang === "en" && row.title_en) || row.title_bn || "", (lang === "en" && row.body_en) || row.body_bn || ""] : null;
+  const [t, b] = fromRow && (fromRow[0] || fromRow[1]) ? fromRow : (T[stage] || T.start);
   const parts = [fill(b, v)];
   if (content) {
     const text = (lang === "en" && content.body_en) || content.body_bn || content.body_en || "";
@@ -359,6 +428,36 @@ export function renderBrainMessage(payload = {}, content = null) {
   }
   if (p.travel && ["dhuhr", "asr", "isha"].includes(p.prayer) && ["start", "adhan", "jamaat", "ask"].includes(stage)) parts.push(fill(T.travel, v));
   return { title: fill(t, v), body: parts.filter(Boolean).join("\n\n"), stage };
+}
+
+/** Library texts that may go out as a daily nasihat: active and with a source (সূত্র). */
+export const sourcedNasihat = (library = []) => (library || []).filter((x) => x && x.is_active !== false && String(x.source || "").trim() && String(x.body_bn || "").trim());
+
+/** N different texts for one user and day (repeats only when the library is smaller than N). */
+export function dailyPicks(pool = [], seed = "", n = 10) {
+  const list = [...pool].sort((a, b) => (hash(`${seed}|${a.id}`) - hash(`${seed}|${b.id}`)) || String(a.id).localeCompare(String(b.id)));
+  return list.slice(0, Math.max(1, Math.min(n, list.length)));
+}
+
+/** Base instant of a custom message for one prayer (null when that time is unknown). */
+export function customAnchorTime(row, { waqt = null, adhanAt = null, jamaatAt = null, end = null } = {}) {
+  const a = CATALOG_ANCHORS.includes(row?.anchor) ? row.anchor : "waqt";
+  if (a === "adhan") return adhanAt || waqt;
+  if (a === "jamaat") return jamaatAt || null;
+  if (a === "waqt_end") return end || null;
+  return waqt;
+}
+
+/** Clean custom-message timing: offset −240…+600 min, 1–12 times, 1–240 min apart. */
+export function customTiming(row = {}) {
+  const c = (v, lo, hi, d) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
+  return {
+    anchor: CATALOG_ANCHORS.includes(row.anchor) ? row.anchor : "waqt",
+    offset: c(row.offset_minutes, -240, 600, 0),
+    count: c(row.repeat_count, 1, 12, 1),
+    every: c(row.repeat_interval_minutes, 1, 240, 10),
+    fixed: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(row.fixed_time || "")) ? row.fixed_time : null,
+  };
 }
 
 /**
@@ -369,7 +468,8 @@ export function renderBrainMessage(payload = {}, content = null) {
  * attendancePrayers (prayers an admin attendance schedule already asks).
  */
 export function planBrainJobsForUser(adhan, opts) {
-  const { user, prefs, brain: rawBrain, channels = [], location, settings = {}, overrides = [], mosque = null, calendar = [], schedules = [], ownName = "", state = {}, profile = null, library = [], attendancePrayers = [], now = new Date(), lookaheadHours = 6, graceMinutes = 2 } = opts || {};
+  const { user, prefs, brain: rawBrain, channels = [], location, settings = {}, overrides = [], mosque = null, calendar = [], schedules = [], ownName = "", state = {}, profile = null, library = [], attendancePrayers = [], catalog = [], now = new Date(), lookaheadHours = 6, graceMinutes = 2 } = opts || {};
+  const customs = (catalog || []).filter((r) => r && r.kind === "custom" && r.is_active !== false && (r.body_bn || r.title_bn));
   const brain = normalizeBrain(rawBrain);
   if (!brain.enabled || !location || !user?.id) return [];
   const live = channels.filter((c) => c === "push" || c === "in_app");
@@ -424,6 +524,8 @@ export function planBrainJobsForUser(adhan, opts) {
       const used = new Set();
       for (const s of plan) {
         if (modeSkipReason({ kind: "brain_step", stage: s.stage }, state, s.at, tz)) continue;
+        // The admin turned this step's text off in the message list.
+        if (stageOff(catalog, s.stage, prayer)) continue;
         const c = pickContent(library, { userId: user.id, date, prayer, stage: s.stage, step: s.step, used });
         push("brain_step", stream, s.at, `brain:${date}:${prayer}:${s.at.getTime() / minute}`, {
           ...base, stage: s.stage, step: s.step, total: s.total, adhan: s.adhan, content_id: c?.id || null,
@@ -432,21 +534,77 @@ export function planBrainJobsForUser(adhan, opts) {
       // "নামাজ আদায় করেছেন কি?" unless an admin attendance schedule already asks this prayer.
       const askBase = jamaatAt || waqt;
       const askAt = new Date(floorMin(askBase.getTime() + brain.ask_after_minutes * minute));
-      if (!attendancePrayers.includes(prayer) && (!end || askAt < end) && !modeSkipReason({ kind: "brain_ask" }, state, askAt, tz)) {
+      if (!attendancePrayers.includes(prayer) && !stageOff(catalog, "ask", prayer) && (!end || askAt < end) && !modeSkipReason({ kind: "brain_ask" }, state, askAt, tz)) {
         const c = pickContent(library, { userId: user.id, date, prayer, stage: "ask", step: 0, used });
         push("brain_ask", stream, askAt, `brain-ask:${date}:${prayer}`, { ...base, content_id: c?.id || null });
       }
       if (end) {
         const lastAt = new Date(floorMin(end.getTime() - brain.last_call_minutes * minute));
-        if (lastAt > askAt && !modeSkipReason({ kind: "brain_last_call" }, state, lastAt, tz)) {
+        if (lastAt > askAt && !stageOff(catalog, "last_call", prayer) && !modeSkipReason({ kind: "brain_last_call" }, state, lastAt, tz)) {
           const c = pickContent(library, { userId: user.id, date, prayer, stage: "last_call", step: 0, used });
           push("brain_last_call", stream, lastAt, `brain-last:${date}:${prayer}`, { ...base, content_id: c?.id || null });
         }
         const missAt = new Date(floorMin(end.getTime() + minute));
-        if (brain.missed_alert && !modeSkipReason({ kind: "brain_missed" }, state, missAt, tz)) {
+        if (brain.missed_alert && !stageOff(catalog, "missed", prayer) && !modeSkipReason({ kind: "brain_missed" }, state, missAt, tz)) {
           const c = pickContent(library, { userId: user.id, date, prayer, stage: "missed", step: 0, used });
           const chans = [stream, ...(brain.missed_email && channels.includes("email") ? ["email"] : [])];
           for (const ch of chans) push("brain_missed", ch, missAt, `brain-missed:${date}:${prayer}`, { ...base, content_id: c?.id || null, dedupe: `brain-missed:${date}:${prayer}`, important: true });
+        }
+      }
+    }
+    // Daily nasihat: N sourced texts a day from the admin's library (never written by AI).
+    // Count and times come from the message list's "নসিহত" row.
+    if (!stageOff(catalog, "nasihat", null) && (!Array.isArray(catalog) || !catalog.length || catalog.some((r) => r && r.kind === "nasihat"))) {
+      const nr = (catalog || []).find((r) => r && r.kind === "nasihat" && r.is_active !== false) || NASIHAT_DEFAULT;
+      const t = customTiming({ ...NASIHAT_DEFAULT, ...nr, anchor: "fixed", fixed_time: nr.fixed_time || NASIHAT_DEFAULT.fixed_time, repeat_count: nr.repeat_count ?? NASIHAT_DEFAULT.repeat_count, repeat_interval_minutes: nr.repeat_interval_minutes ?? NASIHAT_DEFAULT.repeat_interval_minutes });
+      const pool = sourcedNasihat(library);
+      if (t.fixed && pool.length) {
+        const [hh, mm] = t.fixed.split(":").map(Number);
+        const baseAt = zonedTimeToInstant(y, m, d, hh, mm, tz);
+        const picks = dailyPicks(pool, `${user.id}|${date}`, t.count);
+        for (let i = 0; i < t.count; i++) {
+          const at1 = new Date(floorMin(baseAt.getTime() + i * t.every * minute));
+          if (modeSkipReason({ kind: "brain_nasihat" }, state, at1, tz)) continue;
+          push("brain_nasihat", stream, at1, `brain-nasihat:${date}:${i}`, {
+            date, prayer: null, content_id: picks[i % picks.length].id, step: i + 1, total: t.count, tag: `brain-nasihat:${date}:${i}`,
+          });
+        }
+      }
+    }
+    // The admin's own messages (message list → "নতুন বার্তা"): per prayer, from the
+    // waqt / adhan / jamaat / end of waqt, or at a fixed clock time; repeated N times.
+    for (const row of customs) {
+      const t = customTiming(row);
+      if (t.anchor === "fixed") {
+        if (!t.fixed) continue;
+        const [hh, mm] = t.fixed.split(":").map(Number);
+        const baseAt = zonedTimeToInstant(y, m, d, hh, mm, tz);
+        for (let i = 0; i < t.count; i++) {
+          const at1 = new Date(floorMin(baseAt.getTime() + i * t.every * minute));
+          if (modeSkipReason({ kind: "brain_custom" }, state, at1, tz)) continue;
+          push("brain_custom", stream, at1, `brain-custom:${row.id}:${date}:fixed:${i}`, {
+            date, prayer: row.prayer || null, catalog_id: row.id, step: i + 1, total: t.count, tag: `brain-custom:${row.id}:${date}`,
+          });
+        }
+        continue;
+      }
+      for (const prayer of BRAIN_PRAYERS) {
+        if (row.prayer && row.prayer !== prayer) continue;
+        const waqt = times[prayer];
+        if (!waqt) continue;
+        const end = endOf(prayer);
+        const jamaatAt = jt[prayer] || null;
+        const baseAt = customAnchorTime(row, { waqt, adhanAt: at[prayer] || null, jamaatAt, end });
+        if (!baseAt) continue;
+        const labelKey = prayer === "dhuhr" && weekday === 5 ? "jumuah" : prayer;
+        for (let i = 0; i < t.count; i++) {
+          const at1 = new Date(floorMin(baseAt.getTime() + (t.offset + i * t.every) * minute));
+          if (modeSkipReason({ kind: "brain_custom" }, state, at1, tz)) continue;
+          push("brain_custom", stream, at1, `brain-custom:${row.id}:${date}:${prayer}:${i}`, {
+            prayer, prayer_label_key: labelKey, date, waqt_at: waqt.toISOString(), waqt_end: end ? end.toISOString() : null,
+            jamaat_at: jamaatAt ? jamaatAt.toISOString() : null, place: dayMosque?.name || "", travel,
+            catalog_id: row.id, step: i + 1, total: t.count, tag: `brain-custom:${row.id}:${date}:${prayer}`,
+          });
         }
       }
     }

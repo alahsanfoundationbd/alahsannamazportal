@@ -9,7 +9,71 @@ import { BD_DISTRICTS, BD_DIVISIONS } from "./bdDistricts.js";
 
 export const TG_KINDS = ["telegram_prayer", "telegram_daily", "telegram_islamic", "telegram_announcement", "telegram_test", "telegram_system"];
 /** A Telegram message that could not go out within this time is dropped instead of arriving late. */
-export const TG_STALE_MINUTES = { telegram_prayer: 25, telegram_daily: 180, telegram_islamic: 360, telegram_announcement: 24 * 60, telegram_test: 30, telegram_system: 24 * 60 };
+// ---------------------------------------------------------------- web ⇄ Telegram parity
+/** Website kinds Telegram receives too (same rows, same time, same text). */
+export const MIRROR_KINDS = ["brain_step", "brain_ask", "brain_last_call", "brain_missed", "brain_report", "brain_custom", "brain_nasihat", "attendance", "attendance_reply"];
+/** Attendance buttons on Telegram: j=জামাতে a=একা n=এখনো পড়িনি q=কাযা (p = older "পড়েছি"). */
+export const ATT_CODE = { j: "jamaat", a: "alone", n: "not_prayed", q: "qada", p: "prayed" };
+export const ATT_CODE_OF = Object.fromEntries(Object.entries(ATT_CODE).map(([c, r]) => [r, c]));
+/** Answer buttons a brain message carries (web inbox/push and Telegram alike). */
+export const brainAnswers = (kind) =>
+  kind === "brain_ask" ? ["jamaat", "alone", "not_prayed", "qada"]
+    : kind === "brain_missed" ? ["qada", "alone"]
+      : kind === "brain_step" || kind === "brain_last_call" || kind === "brain_custom" ? ["jamaat", "alone"] : [];
+
+/**
+ * The website rows of one user → the same rows for their Telegram chat.
+ * One Telegram row per message (push + in-app + email of the same reminder are one
+ * message), same scheduled second, same payload; the key is the web key with the
+ * channel swapped, so planning again never sends twice.
+ * `pseudo` = rows planned only for Telegram (no website stream): keyed per chat.
+ */
+export function mirrorToTelegram(rows = [], account, settings = {}, { pseudo = false } = {}) {
+  if (!account || !account.is_active || account.blocked_at || settings.enabled === false) return [];
+  const seen = new Set();
+  const out = [];
+  for (const r of rows || []) {
+    if (!r || !MIRROR_KINDS.includes(r.kind) || r.kind === "attendance_reply" || r.channel === "telegram") continue;
+    const key = String(r.idempotency_key || "");
+    const parts = key.split(":");
+    const rest = parts.length > 2 ? parts.slice(2).join(":") : key;
+    if (seen.has(rest)) continue;
+    seen.add(rest);
+    const p = r.payload || {};
+    const pk = p.prayer === "jumuah" ? "dhuhr" : p.prayer;
+    if (pk && PRAYERS.includes(pk) && (account[`${pk}_enabled`] === false || settings.prayers?.[pk] === false)) continue;
+    const linked = Boolean(account.user_id) && (!pseudo || r.user_id === account.user_id);
+    out.push({
+      ...r,
+      user_id: linked ? account.user_id : null,
+      channel: "telegram",
+      max_attempts: 4,
+      idempotency_key: linked ? `${account.user_id}:telegram:${rest}` : `tg:${account.id}:${rest}`,
+      payload: { ...p, telegram_account_id: account.id },
+    });
+  }
+  return out;
+}
+
+/** A website message as a Telegram message: same title and text, plus the answer buttons. */
+export function renderMirrored({ title = "", body = "", kind = "", date = "", prayer = "", lang = "bn", siteUrl = "" }) {
+  const l = lang2(lang);
+  const text = `<b>${esc(title)}</b>${body ? `\n\n${esc(body)}` : ""}`;
+  const answers = prayer && date ? (kind === "attendance" ? ["jamaat", "alone", "not_prayed", "qada"] : brainAnswers(kind)) : [];
+  const rows = [];
+  const btn = (r) => ({ text: ATT_BUTTON[l][r], callback_data: `a:${date}:${prayer}:${ATT_CODE_OF[r]}` });
+  for (let i = 0; i < answers.length; i += 2) rows.push(answers.slice(i, i + 2).map(btn));
+  if (siteUrl && /^https:\/\//.test(siteUrl) && (kind === "brain_report")) rows.push([{ text: l === "en" ? "My prayer tracker" : "আমার নামাজ ট্র্যাকার", url: `${siteUrl.replace(/\/$/, "")}/namaz/tracker` }]);
+  return { text, reply_markup: rows.length ? { inline_keyboard: rows } : undefined };
+}
+export const ATT_BUTTON = {
+  bn: { jamaat: "🕌 জামাতে", alone: "✅ একা", not_prayed: "⏳ এখনো পড়িনি", qada: "🔁 কাযা", prayed: "✅ পড়েছি" },
+  en: { jamaat: "🕌 In jamaat", alone: "✅ Alone", not_prayed: "⏳ Not yet", qada: "🔁 Qada", prayed: "✅ Prayed" },
+};
+
+export const TG_STALE_MINUTES = { telegram_prayer: 25, telegram_daily: 180, telegram_islamic: 360, telegram_announcement: 24 * 60, telegram_test: 30, telegram_system: 24 * 60,
+  // mirrored website kinds: the same "too late" limits as on the web
+  brain_step: 10, brain_ask: 60, brain_last_call: 20, brain_missed: 120, brain_report: 24 * 60, brain_custom: 15, brain_nasihat: 45, attendance: 45, attendance_reply: 180 };
 export const PREF_FIELDS = ["fajr_enabled", "dhuhr_enabled", "asr_enabled", "maghrib_enabled", "isha_enabled", "daily_schedule_enabled", "announcements_enabled", "dua_enabled", "hadith_enabled", "system_enabled"];
 export const BRAND = "AL AHSAN NAMAZ";
 
@@ -252,6 +316,7 @@ export function parseCallback(data) {
   if ((m = s.match(/^div:(\d{1,2})$/)) && BD_DIVISIONS.some((d) => d.id === m[1])) return { action: "districts", division: m[1] };
   if ((m = s.match(/^dis:([A-Za-z' -]{2,40})$/)) && BD_DISTRICTS.some((d) => d.name === m[1])) return { action: "district", district: m[1] };
   if ((m = s.match(/^p:(\d{4}-\d{2}-\d{2}):(fajr|dhuhr|asr|maghrib|isha)$/))) return { action: "prayed", date: m[1], prayer: m[2] };
+  if ((m = s.match(/^a:(\d{4}-\d{2}-\d{2}):(fajr|dhuhr|asr|maghrib|isha|jumuah):([janqp])$/))) return { action: "attend", date: m[1], prayer: m[2], response: ATT_CODE[m[3]] };
   if (s === "resume") return { action: "resume" };
   return null;
 }
@@ -322,7 +387,7 @@ const hhmm = (v, fallback) => (/^\d{1,2}:\d{2}$/.test(String(v || "")) ? String(
  * The idempotency key is per chat, day and prayer: planning again never duplicates.
  */
 /** @param {any} [_o] */
-export function planTelegramJobsForAccount({ account, settings = {}, location, tz = "Asia/Dhaka", dayFor, now = new Date(), lookaheadHours = 6, graceMinutes = 2 }) {
+export function planTelegramJobsForAccount({ account, settings = {}, location, tz = "Asia/Dhaka", dayFor, now = new Date(), lookaheadHours = 6, graceMinutes = 2, skipPrayer = false }) {
   if (!account || !account.is_active || account.blocked_at || settings.enabled === false) return [];
   const from = now.getTime() - graceMinutes * 60000;
   const to = now.getTime() + lookaheadHours * 3600000;
@@ -339,7 +404,9 @@ export function planTelegramJobsForAccount({ account, settings = {}, location, t
     const { times, jamaat = {} } = dayFor(date);
     const [y, m, d] = date.split("-").map(Number);
     const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
-    for (const prayer of PRAYERS) {
+    // With the central brain on, prayer messages come from the same stream as the
+    // website (mirrorToTelegram); the old single "waqt started" message is not planned.
+    for (const prayer of skipPrayer ? [] : PRAYERS) {
       if (!account[`${prayer}_enabled`] || settings.prayers?.[prayer] === false || !times[prayer]) continue;
       const at = times[prayer].getTime();
       if (at < from || at > to) continue;
@@ -381,8 +448,12 @@ export function planTelegramAnnouncementJobs({ accounts = [], announcement, now 
 }
 
 // ---------------------------------------------------------------- send-time checks
-/** Reason to drop a claimed Telegram job, or null to send it. */
-export function telegramSkipReason(job, { account, settings = {}, now = new Date(), prayed = false }) {
+/**
+ * Reason to drop a claimed Telegram job, or null to send it.
+ * @param {any} job
+ * @param {{ account?: any, settings?: any, now?: Date, prayed?: boolean, attended?: boolean, brainReason?: string | null }} opts
+ */
+export function telegramSkipReason(job, { account, settings = {}, now = new Date(), prayed = false, attended = false, brainReason = null }) {
   if (!account) return "Telegram অ্যাকাউন্ট পাওয়া যায়নি";
   if (job.kind !== "telegram_test") {
     if (settings.enabled === false) return "অ্যাডমিন Telegram বন্ধ রেখেছেন";
@@ -393,6 +464,17 @@ export function telegramSkipReason(job, { account, settings = {}, now = new Date
       if (!account[`${p.prayer}_enabled`]) return "এই নামাজের Telegram বার্তা বন্ধ";
       if (settings.prayers?.[p.prayer] === false) return "অ্যাডমিন এই নামাজের Telegram বার্তা বন্ধ রেখেছেন";
       if (prayed) return "নামাজ পড়া হয়েছে বলে চিহ্নিত";
+    }
+    // The website's stream on Telegram: same switches, same stop rules as on the web.
+    if (MIRROR_KINDS.includes(job.kind) && !p.test) {
+      const pk = p.prayer === "jumuah" ? "dhuhr" : p.prayer;
+      if (pk && PRAYERS.includes(pk)) {
+        if (account[`${pk}_enabled`] === false) return "এই নামাজের Telegram বার্তা বন্ধ";
+        if (settings.prayers?.[pk] === false) return "অ্যাডমিন এই নামাজের Telegram বার্তা বন্ধ রেখেছেন";
+      }
+      if (job.kind !== "attendance" && brainReason) return brainReason;
+      if (["brain_ask", "brain_last_call", "brain_missed", "attendance"].includes(job.kind) && attended) return "ব্যবহারকারী হাজিরা দিয়েছেন";
+      if (["brain_step", "brain_ask", "brain_last_call", "brain_missed", "brain_custom"].includes(job.kind) && prayed) return "নামাজ পড়া হয়েছে বলে চিহ্নিত";
     }
     if (job.kind === "telegram_daily" && (!account.daily_schedule_enabled || settings.daily_schedule?.enabled === false)) return "দৈনিক সময়সূচি বন্ধ";
     if (job.kind === "telegram_islamic" && ((!account.dua_enabled && !account.hadith_enabled) || settings.islamic?.enabled === false)) return "ইসলামিক বার্তা বন্ধ";

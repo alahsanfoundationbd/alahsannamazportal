@@ -20,13 +20,14 @@ import { SIMPLE_PRAYERS } from "./simplePrayer";
 import AttendanceAdmin from "./AttendanceAdmin";
 import EngineStatus from "./EngineStatus";
 import BrainAdmin from "./BrainAdmin";
+import MessageCatalogAdmin from "./MessageCatalogAdmin";
 import LiveMonitor from "./LiveMonitor";
 import UserJobs from "./UserJobs";
 import { OLD_ADMIN_PATHS } from "./adminHelpers";
 import { FaTelegramPlane } from "react-icons/fa";
 import TelegramAdmin from "./TelegramAdmin";
 import { CHANNEL_SHORT, KIND_BN, LANG_BN, ROLE_BN, SECTION_BN, STATUS_BN, TEMPLATE_BN } from "./labels";
-import { FiActivity, FiCpu, FiBarChart2, FiCalendar, FiClock, FiEdit2, FiGrid, FiMenu, FiPlay, FiSend, FiSettings, FiStar, FiTrash2, FiUsers, FiX } from "react-icons/fi";
+import { FiActivity, FiCpu, FiBarChart2, FiCalendar, FiClock, FiEdit2, FiGrid, FiMenu, FiMessageSquare, FiPlay, FiSend, FiSettings, FiStar, FiTrash2, FiUsers, FiX } from "react-icons/fi";
 import { useBranding } from "../../context/BrandingContext";
 import { fromFriendly, toFriendly } from "../lib/placeholders";
 
@@ -904,6 +905,7 @@ const MENU = [
   ["", FiGrid, "সারাংশ", "Overview"],
   ["monitor", FiActivity, "লাইভ মনিটর", "Live monitor"],
   ["brain", FiCpu, "মূল মস্তিষ্ক", "Central brain"],
+  ["messages", FiMessageSquare, "সব বার্তা", "All messages"],
   ...SIMPLE_PRAYERS.map((p) => [`prayer/${p}`, FiClock, SECTION_BN[p], p]),
   ["calendar", FiCalendar, "ক্যালেন্ডার", "Calendar"],
 ];
@@ -1013,6 +1015,7 @@ const AdminDashboard = () => {
           <Route index element={<Dashboard />} />
           <Route path="monitor" element={<LiveMonitor />} />
           <Route path="brain" element={<BrainAdmin />} />
+          <Route path="messages" element={<MessageCatalogAdmin />} />
           <Route path="prayer/:prayer" element={<SimplePrayerAdmin />} />
           <Route path="prayer" element={<Navigate to="/namaz/admin/prayer/fajr" replace />} />
           <Route path="calendar/*" element={<Calendars />} />

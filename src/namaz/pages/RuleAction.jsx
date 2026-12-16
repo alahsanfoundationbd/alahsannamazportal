@@ -28,7 +28,7 @@ const RuleAction = () => {
   }, [supabase]);
 
   if (!fields.s || !fields.a) return <Notice tone="red">লিংকটি সঠিক নয়।</Notice>;
-  const heading = { unsubscribe: "ইমেইল বন্ধ", snooze: "পরে মনে করানো", later: "পড়ে নিব", done: "ইফতার করেছি", att_prayed: "হাজিরা: নামাজ পড়েছি", att_not_prayed: "হাজিরা: নামাজ পড়িনি", att_qada: "হাজিরা: কাজা আদায় করেছি" }[fields.a] || "নামাজ পড়া হয়েছে";
+  const heading = { unsubscribe: "ইমেইল বন্ধ", snooze: "পরে মনে করানো", later: "পড়ে নিব", done: "ইফতার করেছি", att_jamaat: "হাজিরা: জামাতে পড়েছি", att_alone: "হাজিরা: একা পড়েছি", att_prayed: "হাজিরা: নামাজ পড়েছি", att_not_prayed: "হাজিরা: এখনো পড়িনি", att_qada: "হাজিরা: কাজা আদায় করেছি" }[fields.a] || "নামাজ পড়া হয়েছে";
   return (
     <Card className="mx-auto max-w-lg text-center">
       <h2 className="text-xl font-bold">{heading}</h2>

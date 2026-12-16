@@ -6,8 +6,11 @@ import type { SupabaseClient } from "npm:@supabase/supabase-js@2.49.4";
 import { computeDay, zonedDateString, addDays } from "./prayerCore.js";
 import { jamaatTimesForDay, mosqueForDate, pickMosque } from "./jamaatCore.js";
 import { backoffMinutes } from "./notifyCore.js";
-import { enqueue, healthLog, platformSettings } from "./server.ts";
+import { enqueue, healthLog, loadCatalog, platformSettings } from "./server.ts";
+import { BRAIN_PRAYERS, learnProfile, modeSkipReason, normalizeBrain, periodSummary, planBrainJobsForUser, renderBrainMessage, renderReportMessage, streaks } from "./brainCore.js";
+import { renderAttendanceMessage, renderAttendanceReply } from "./attendanceCore.js";
 import {
+  ATT_BUTTON, MIRROR_KINDS, mirrorToTelegram, renderMirrored,
   BOT_COMMANDS, PREF_FIELDS, aboutText, classifyTelegramError, districtLabel, districtsKeyboard, divisionsKeyboard, esc, helpText, lang2,
   locationKeyOf, parseCallback, parseCommand, parseLinkPayload, pickIslamic, planTelegramAnnouncementJobs, planTelegramJobsForAccount,
   renderAnnouncement, renderFajr, renderIslamic, renderPrayerMessage, renderSchedule, replyKeyboard, resolveLocation, settingsKeyboard,
@@ -57,7 +60,7 @@ export async function loadContexts(db: Db, accounts: Row[], all: Row) {
   const [{ data: locs }, { data: calc }, { data: jprefs }, { data: mosques }, { data: overrides }, { data: calendar }] = await Promise.all([
     userIds.length ? db.from("user_locations").select("*").in("user_id", userIds).eq("is_default", true) : Promise.resolve({ data: [] }),
     userIds.length ? db.from("prayer_settings").select("*").in("user_id", userIds) : Promise.resolve({ data: [] }),
-    userIds.length ? db.from("jamaat_preferences").select("user_id,enabled,mosque_id,custom_times").in("user_id", userIds) : Promise.resolve({ data: [] }),
+    userIds.length ? db.from("jamaat_preferences").select("user_id,enabled,mosque_id,custom_times,own_mosque_name").in("user_id", userIds) : Promise.resolve({ data: [] }),
     db.from("mosques").select("id,name,jamaat_times,adhan_times,is_default").eq("is_active", true),
     db.from("prayer_time_overrides").select("*").eq("is_active", true),
     db.from("mosque_jamaat_calendar").select("mosque_id,jamaat_date,jamaat_times,adhan_times,note").gte("jamaat_date", addDays(today, -1)).lte("jamaat_date", addDays(today, 2)),
@@ -81,7 +84,7 @@ export async function loadContexts(db: Db, accounts: Row[], all: Row) {
       const jamaat = dayMosque ? jamaatTimesForDay({ times, date, timeZone: tz, weekday, custom: jp?.custom_times || {}, mosque: dayMosque }) : {};
       return { times, jamaat, weekday };
     };
-    return { location, tz, dayFor, mosqueName: mosque?.name || "", hijriOffset: Number(cs.hijri_offset_days) || 0 };
+    return { location, tz, dayFor, mosqueName: mosque?.name || "", hijriOffset: Number(cs.hijri_offset_days) || 0, cs, mosque: a.user_id ? mosque : pickMosque(null, mosques || []), overrides: overrides || [], calendar: calendar || [], jp };
   };
 }
 
@@ -116,21 +119,68 @@ export async function ensureBotSetup(db: Db) {
   return r;
 }
 
-export async function planTelegramJobs(db: Db, { now = new Date(), lookaheadHours = 6 } = {}) {
+/**
+ * Telegram planning. With the central brain on, every chat gets the website's
+ * stream: linked chats are mirrored by the scheduler while it plans the user
+ * (`mirrored` = those chat ids); chats without a website stream (not linked, or a
+ * linked user with no web channel) get the same plan made here. Old single
+ * "waqt started" messages are then not planned (and waiting ones stop).
+ */
+export async function planTelegramJobs(db: Db, { now = new Date(), lookaheadHours = 6, mirrored = new Set<string>() as Set<string> } = {}) {
   try { await ensureBotSetup(db); } catch (e) { console.warn("telegram setup", String((e as Error)?.message || e)); }
   const { all, tg } = await telegramSettings(db);
   if (tg.enabled === false || all.notifications_global?.paused) return { planned: 0, inserted: 0 };
   const accounts = await activeAccounts(db);
   if (!accounts.length) return { planned: 0, inserted: 0 };
+  const brain = normalizeBrain(all.brain);
   const ctxFor = await loadContexts(db, accounts, all);
   const rows: Row[] = [];
+  let library: Row[] = [], catalog: Row[] = [], states: Row[] = [], tracking: Row[] = [], tgAnswers: Row[] = [];
+  const own = accounts.filter((a) => !mirrored.has(a.id));
+  if (brain.enabled) {
+    // Waiting old-style prayer messages stop: the stream replaces them (no doubles).
+    await db.from("notification_jobs").update({ status: "cancelled", locked_at: null, last_error: "মূল মস্তিষ্ক চালু: Telegram এখন ওয়েবসাইটের মতো একই বার্তা পায়" })
+      .in("status", ["pending", "retry"]).eq("kind", "telegram_prayer");
+    if (own.length) {
+      const linked = own.map((a) => a.user_id).filter(Boolean);
+      const since = new Date(now.getTime() - 31 * 86400000).toISOString().slice(0, 10);
+      const [lib, cat, st, tr, ta] = await Promise.all([
+        db.from("brain_messages").select("id,kind,stage,prayer,is_active,source,body_bn").eq("is_active", true),
+        loadCatalog(db),
+        linked.length ? db.from("user_brain_state").select("*").in("user_id", linked) : Promise.resolve({ data: [] }),
+        linked.length ? db.from("prayer_tracking").select("user_id,prayer_date,prayer,status").in("user_id", linked).gte("prayer_date", since) : Promise.resolve({ data: [] }),
+        db.from("telegram_attendance").select("account_id,prayer_date,prayer,response").in("account_id", own.map((a) => a.id)).gte("prayer_date", since),
+      ]);
+      library = lib.data || []; catalog = cat as Row[]; states = (st as Row).data || []; tracking = (tr as Row).data || [];
+      tgAnswers = ta.error ? [] : ta.data || [];
+    }
+  }
   for (const a of accounts) {
     const c = ctxFor(a);
-    rows.push(...planTelegramJobsForAccount({ account: a, settings: tg, location: c.location, tz: c.tz, dayFor: c.dayFor, now, lookaheadHours }));
+    rows.push(...planTelegramJobsForAccount({ account: a, settings: tg, location: c.location, tz: c.tz, dayFor: c.dayFor, now, lookaheadHours, skipPrayer: brain.enabled }));
+    if (!brain.enabled || mirrored.has(a.id)) continue;
+    // The same stream the website would send this person (same planner, same texts).
+    const uid = a.user_id || `tg-${a.id}`;
+    const today = zonedDateString(now, c.tz);
+    const history = a.user_id
+      ? tracking.filter((t) => t.user_id === a.user_id)
+      : tgAnswers.filter((t) => t.account_id === a.id).map((t) => ({ prayer_date: t.prayer_date, prayer: t.prayer === "jumuah" ? "dhuhr" : t.prayer, status: TG_STATUS[t.response] || "missed" }));
+    const loc = { ...c.location, location_key: locationKeyOf(c.location) };
+    const web = planBrainJobsForUser(adhan, {
+      user: { id: uid }, prefs: { language: a.language }, brain, channels: ["in_app"], location: loc, settings: c.cs, overrides: c.overrides,
+      mosque: c.mosque, calendar: c.calendar, schedules: [], ownName: c.jp?.own_mosque_name || "",
+      state: states.find((x) => x.user_id === a.user_id) || {}, profile: learnProfile(history, { today, threshold: brain.weak_threshold } as any),
+      // No website stream here, so no admin হাজিরা schedule either: the brain asks the question itself.
+      library, attendancePrayers: [], catalog, now, lookaheadHours,
+    });
+    rows.push(...mirrorToTelegram(web, a, tg, { pseudo: true }));
   }
   const inserted = await enqueue(db, rows);
-  return { planned: rows.length, inserted, accounts: accounts.length };
+  return { planned: rows.length, inserted, accounts: accounts.length, mirrored: mirrored.size, own: brain.enabled ? own.length : 0 };
 }
+
+/** Telegram answer → tracker status (for chats without a website account). */
+const TG_STATUS: Record<string, string> = { jamaat: "jamaat", alone: "on_time", prayed: "on_time", qada: "qada", not_prayed: "missed" };
 
 /** Telegram copies of an announcement whose channels include "telegram" (called when it is due). */
 export async function planTelegramAnnouncement(db: Db, announcement: Row, now = new Date()) {
@@ -166,6 +216,9 @@ export async function deliverTelegramJobs(db: Db, jobs: Row[]) {
       .in("prayer_date", [...new Set(pj.map((j) => j.payload?.date))]).in("status", ["on_time", "late", "qada", "jamaat"])
     : { data: [] };
   const prayed = new Set((tracked || []).map((t: Row) => `${t.user_id}|${t.prayer_date}|${t.prayer}`));
+  // The website's stream on Telegram: texts, answers and modes, exactly as the web sender reads them.
+  const mx = await mirrorContext(db, mine.filter((j) => MIRROR_KINDS.includes(j.kind)), all);
+  for (const k of mx.prayed) prayed.add(k);
   const site = siteBase();
   const lastChat = new Map<number, number>();
   let lastSend = 0, lastOkAt: string | null = null, lastErr: string | null = null;
@@ -175,13 +228,20 @@ export async function deliverTelegramJobs(db: Db, jobs: Row[]) {
     if (wait > 0) await sleep(Math.min(wait, 14000));
     const account = accounts.get(job.payload?.telegram_account_id) as Row;
     const p = job.payload || {};
-    const reason = telegramSkipReason(job, { account, settings: tg, now: new Date(), prayed: prayed.has(`${job.user_id}|${p.date}|${p.prayer}`) });
+    const who = job.user_id || `tg-${p.telegram_account_id}`;
+    const pk = p.prayer === "jumuah" ? "dhuhr" : p.prayer;
+    const reason = telegramSkipReason(job, {
+      account, settings: tg, now: new Date(),
+      prayed: prayed.has(`${who}|${p.date}|${pk}`),
+      attended: mx.attended.has(`${who}|${p.date}|${pk}`),
+      brainReason: mx.brainReason(job),
+    });
     let update: Row, log: Row;
     if (reason) {
       update = { status: "skipped", last_error: reason, locked_at: null };
       log = { status: "skipped", provider: "telegram", error: reason };
     } else {
-      const msg = renderTelegramJob(job, account, ctxFor(account), tg, site);
+      const msg = MIRROR_KINDS.includes(job.kind) ? await mx.render(job) : renderTelegramJob(job, account, ctxFor(account), tg, site);
       // Pace: global gap, and at least a second between two messages to the same chat.
       const gap = Math.max(0, lastSend + MIN_GAP_MS - Date.now(), (lastChat.get(account.chat_id) || 0) + 1000 - Date.now());
       if (gap) await sleep(gap);
@@ -222,6 +282,81 @@ export async function deliverTelegramJobs(db: Db, jobs: Row[]) {
   if (lastOkAt || lastErr) await touchState(db, Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)));
   if (counts.failed) await healthLog(db, "telegram", "warning", `${counts.failed} Telegram message(s) failed`, counts);
   return counts;
+}
+
+/**
+ * What the web sender knows for the mirrored jobs of one run: library texts, the
+ * admin's message list, attendance schedules/replies, who answered, users' modes.
+ * Chats without a website account use their Telegram answers (telegram_attendance).
+ */
+async function mirrorContext(db: Db, jobs: Row[], all: Row) {
+  const empty = { prayed: new Set<string>(), attended: new Set<string>(), brainReason: (_j: Row) => null as string | null, render: async (_j: Row) => ({ text: "", markup: null as any }) };
+  if (!jobs.length) return empty;
+  const brain = normalizeBrain(all.brain);
+  const users = [...new Set(jobs.map((j) => j.user_id).filter(Boolean))];
+  const accs = [...new Set(jobs.filter((j) => !j.user_id).map((j) => j.payload?.telegram_account_id).filter(Boolean))];
+  const dates = [...new Set(jobs.map((j) => j.payload?.date).filter(Boolean))];
+  const contentIds = [...new Set(jobs.map((j) => j.payload?.content_id).filter(Boolean))];
+  const schedIds = [...new Set(jobs.map((j) => j.payload?.schedule_id).filter(Boolean))];
+  const none = Promise.resolve({ data: [] as Row[] });
+  const [catalog, { data: contents }, { data: scheds }, { data: states }, { data: answers }, { data: tracked }, ta] = await Promise.all([
+    loadCatalog(db),
+    contentIds.length ? db.from("brain_messages").select("*").in("id", contentIds) : none,
+    schedIds.length ? db.from("attendance_schedules").select("*").in("id", schedIds) : none,
+    users.length ? db.from("user_brain_state").select("*").in("user_id", users) : none,
+    users.length && dates.length ? db.from("attendance_responses").select("user_id,prayer_date,prayer,response").in("user_id", users).in("prayer_date", dates) : none,
+    users.length && dates.length ? db.from("prayer_tracking").select("user_id,prayer_date,prayer,status").in("user_id", users).in("prayer_date", dates).in("status", ["on_time", "late", "qada", "jamaat"]) : none,
+    accs.length && dates.length ? db.from("telegram_attendance").select("account_id,prayer_date,prayer,response").in("account_id", accs).in("prayer_date", dates) : none,
+  ]);
+  const norm = (pr: string) => (pr === "jumuah" ? "dhuhr" : pr);
+  const attended = new Set<string>(), prayed = new Set<string>();
+  for (const a of (answers || []) as Row[]) attended.add(`${a.user_id}|${a.prayer_date}|${norm(a.prayer)}`);
+  for (const t of (tracked || []) as Row[]) prayed.add(`${t.user_id}|${t.prayer_date}|${t.prayer}`);
+  for (const a of ((ta as Row).error ? [] : (ta as Row).data || []) as Row[]) {
+    const k = `tg-${a.account_id}|${a.prayer_date}|${norm(a.prayer)}`;
+    attended.add(k);
+    if (a.response !== "not_prayed") prayed.add(k);
+  }
+  const contentById = new Map((contents || []).map((c: Row) => [c.id, c]));
+  const schedById = new Map((scheds || []).map((c: Row) => [c.id, c]));
+  const replies = all.attendance_replies || {};
+  const brainReason = (job: Row) => {
+    if (!String(job.kind).startsWith("brain_")) return null;
+    if (job.payload?.test) return null;
+    if (!brain.enabled) return "অ্যাডমিন মূল মস্তিষ্ক বন্ধ করেছেন";
+    const st = ((states || []) as Row[]).find((x) => x.user_id === job.user_id) || {};
+    return modeSkipReason({ kind: job.kind, stage: job.payload?.stage }, st, new Date(job.scheduled_at), job.payload?.timezone || "Asia/Dhaka");
+  };
+  const site = siteBase();
+  const render = async (job: Row) => {
+    const p = job.payload || {};
+    const lang = p.language === "en" ? "en" : "bn";
+    let title = "", body = "";
+    if (job.kind === "brain_report") {
+      let rows: Row[] = [];
+      if (job.user_id) {
+        const { data } = await db.from("prayer_tracking").select("prayer_date,prayer,status").eq("user_id", job.user_id)
+          .gte("prayer_date", new Date(Date.now() - 400 * 86400000).toISOString().slice(0, 10));
+        rows = data || [];
+      } else {
+        const { data } = await db.from("telegram_attendance").select("prayer_date,prayer,response").eq("account_id", p.telegram_account_id)
+          .gte("prayer_date", new Date(Date.now() - 400 * 86400000).toISOString().slice(0, 10));
+        rows = (data || []).map((t: Row) => ({ prayer_date: t.prayer_date, prayer: norm(t.prayer), status: TG_STATUS[t.response] || "missed" }));
+      }
+      const inRange = rows.filter((r) => String(r.prayer_date) >= p.from && String(r.prayer_date) <= p.to);
+      ({ title, body } = renderReportMessage(p, periodSummary(inRange, { from: p.from, to: p.to }), streaks(rows, p.to)) as Row);
+    } else if (String(job.kind).startsWith("brain_")) {
+      ({ title, body } = renderBrainMessage({ ...p, kind: job.kind }, p.content_id ? contentById.get(p.content_id) || null : null, catalog) as Row);
+    } else if (job.kind === "attendance") {
+      const sc = schedById.get(p.schedule_id);
+      ({ title, body } = renderAttendanceMessage(sc || {}, p, {}) as Row);
+    } else if (job.kind === "attendance_reply") {
+      ({ title, body } = renderAttendanceReply(replies, p, {}) as Row);
+    }
+    const m = renderMirrored({ title, body, kind: job.kind, date: p.date, prayer: p.prayer, lang, siteUrl: site });
+    return { text: m.text, markup: m.reply_markup || null };
+  };
+  return { prayed, attended, brainReason, render };
 }
 
 /** Text and buttons for one queued Telegram job. */
@@ -304,14 +439,18 @@ export async function handleUpdate(db: Db, update: Row) {
     let toast = "";
     if (!act) toast = l === "en" ? "This button has expired." : "এই বোতামটি আর কাজ করে না।";
     else if (act.action === "toggle") {
-      const { data } = await db.from("telegram_accounts").update({ [act.field]: !account[act.field] }).eq("id", account.id).select("*").single();
-      await edit(settingsText(data, l, { defaultPlace: await defaultPlace(db, data, all) }), settingsKeyboard(data, l));
-      toast = l === "en" ? "Saved" : "সংরক্ষণ হয়েছে";
+      const { data, error } = await db.from("telegram_accounts").update({ [act.field]: !account[act.field] }).eq("id", account.id).select("*").single();
+      if (error || !data) toast = l === "en" ? "Could not save, please try again." : "সংরক্ষণ হয়নি, আবার চেষ্টা করুন।";
+      else {
+        // The ✅ / ▫️ shown comes from the saved row, so it always matches what is stored.
+        await edit(settingsText(data, l, { defaultPlace: await defaultPlace(db, data, all) }), settingsKeyboard(data, l));
+        toast = l === "en" ? "Saved" : "সংরক্ষণ হয়েছে";
+      }
     } else if (act.action === "all") {
       const patch = Object.fromEntries(PREF_FIELDS.map((f) => [f, act.on]));
-      const { data } = await db.from("telegram_accounts").update({ ...patch, is_active: true, stopped_at: null }).eq("id", account.id).select("*").single();
-      await edit(settingsText(data, l, { defaultPlace: await defaultPlace(db, data, all) }), settingsKeyboard(data, l));
-      toast = act.on ? (l === "en" ? "All on" : "সব চালু") : (l === "en" ? "All off" : "সব বন্ধ");
+      const { data, error } = await db.from("telegram_accounts").update({ ...patch, is_active: true, stopped_at: null }).eq("id", account.id).select("*").single();
+      if (!error && data) await edit(settingsText(data, l, { defaultPlace: await defaultPlace(db, data, all) }), settingsKeyboard(data, l));
+      toast = error || !data ? (l === "en" ? "Could not save, please try again." : "সংরক্ষণ হয়নি, আবার চেষ্টা করুন।") : act.on ? (l === "en" ? "All on" : "সব চালু") : (l === "en" ? "All off" : "সব বন্ধ");
     } else if (act.action === "lang") {
       const { data } = await db.from("telegram_accounts").update({ language: act.lang }).eq("id", account.id).select("*").single();
       await edit(settingsText(data, act.lang, { defaultPlace: await defaultPlace(db, data, all) }), settingsKeyboard(data, act.lang));
@@ -329,6 +468,17 @@ export async function handleUpdate(db: Db, update: Row) {
     } else if (act.action === "today") {
       const t = await todayFor(db, account, all);
       await reply(chat.id, renderSchedule({ times: t.times, date: t.date, tz: t.ctx.tz, lang: l, location: t.ctx.location?.label || "", jamaat: t.jamaat, hijriOffset: t.ctx.hijriOffset }));
+    } else if (act.action === "attend") {
+      // হাজিরা from Telegram: the same record as the website (linked) or the chat's own (not linked).
+      const { data: r, error } = await db.rpc("telegram_attendance_record", { _account: account.id, _date: act.date, _prayer: act.prayer, _response: act.response });
+      if (error) toast = l === "en" ? "Could not save, please try again." : "সংরক্ষণ হয়নি, আবার চেষ্টা করুন।";
+      else {
+        toast = l === "en" ? "Saved. May Allah accept it." : "সংরক্ষণ হয়েছে। আল্লাহ কবুল করুন।";
+        // The buttons of that message now show the answer.
+        const label = (ATT_BUTTON as Record<string, Record<string, string>>)[l][act.response] || "";
+        await tgApi("editMessageReplyMarkup", { chat_id: chat.id, message_id: q.message.message_id, reply_markup: { inline_keyboard: [[{ text: `✔ ${label}`, callback_data: "set" }]] } });
+        if (r?.changed === false) toast = l === "en" ? "Already saved." : "আগেই সংরক্ষণ হয়েছে।";
+      }
     } else if (act.action === "prayed") {
       if (!account.user_id) toast = l === "en" ? "Connect your website account (/connect) to keep a record." : "হিসাব রাখতে ওয়েবসাইটের অ্যাকাউন্ট যুক্ত করুন (/connect)।";
       else {

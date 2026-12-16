@@ -30,6 +30,11 @@
 .text-primary { color: var(--site-primary) !important; }
 .border-primary { border-color: var(--site-primary) !important; }
 .outline-primary { outline-color: var(--site-primary) !important; }
+/* daisyUI checkboxes draw the tick with --chkbg/--chkfg. The custom theme defines no
+   base-content colour, so the tick was invisible although the box was checked
+   (Telegram prayer switches, attendance days, …). Brand blue box, white tick. */
+.checkbox { --chkbg: var(--site-primary, #4A90E2); --chkfg: #ffffff; }
+.checkbox:checked, .checkbox[aria-checked="true"] { border-color: var(--site-primary, #4A90E2); }
 
 /* Progress report as a clean PDF (browser "Save as PDF"): black text on white,
    no colours, no emojis, only the report itself. */

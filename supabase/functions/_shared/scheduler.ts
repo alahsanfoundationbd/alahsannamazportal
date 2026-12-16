@@ -3,7 +3,8 @@
 // dispatcher (announcements, every minute) and the admin "re-plan now" action.
 import * as adhan from "npm:adhan@4.4.3";
 import type { SupabaseClient } from "npm:@supabase/supabase-js@2.49.4";
-import { enqueue, healthLog, platformSettings } from "./server.ts";
+import { enqueue, healthLog, loadCatalog, platformSettings } from "./server.ts";
+import { mirrorToTelegram } from "./telegramCore.js";
 import { enabledChannels, planAnnouncementJobs, planUserJobs } from "./notifyCore.js";
 import { jamaatPolicy, pickMosque } from "./jamaatCore.js";
 import { LEGACY_REMINDER_KINDS, activeRulesFor, planRuleJobsForUser } from "./ruleCore.js";
@@ -118,7 +119,13 @@ export async function runScheduler(db: SupabaseClient, now = new Date()) {
   const streamRule = (r: any) => BRAIN_PRAYERS.includes(r.prayer) && (r.channels || []).some((c: string) => c !== "email");
   // Only messages whose section tab is on count.
   const rules = activeRulesFor(ruleRows || [], sections || []).filter((r: any) => !(brain.enabled && streamRule(r)));
-  const { data: library } = brain.enabled ? await db.from("brain_messages").select("id,stage,prayer,is_active").eq("is_active", true) : { data: [] };
+  const { data: library } = brain.enabled ? await db.from("brain_messages").select("id,kind,stage,prayer,is_active,source,body_bn").eq("is_active", true) : { data: [] };
+  // The admin's message list: edited texts, switched-off steps, own messages, daily nasihat.
+  const catalog = brain.enabled ? await loadCatalog(db) : [];
+  // Telegram gets the very same rows as the website (same time, same text, same count).
+  const tg = settings.telegram || {};
+  const tgOn = tg.enabled !== false;
+  const mirrored = new Set<string>();
   const attendancePrayers = [...new Set((attSchedules || []).map((s: any) => s.prayer === "jumuah" ? "dhuhr" : s.prayer))];
   if (brain.enabled) {
     // One stream, no duplicates: the older reminders and the push/inbox rule messages stop.
@@ -166,6 +173,9 @@ export async function runScheduler(db: SupabaseClient, now = new Date()) {
       brain.enabled ? db.from("prayer_tracking").select("user_id,prayer_date,prayer,status").in("user_id", ids).gte("prayer_date", since) : Promise.resolve({ data: [] }),
       emailVerifiedMap(db, ids),
     ]);
+    const { data: tgLinked } = tgOn
+      ? await db.from("telegram_accounts").select("*").in("user_id", ids).eq("is_active", true).is("blocked_at", null)
+      : { data: [] };
     const rows: any[] = [];
     for (const p of prefs) {
       const profile = profiles?.find((x: any) => x.id === p.user_id);
@@ -175,6 +185,7 @@ export async function runScheduler(db: SupabaseClient, now = new Date()) {
       const cs = { ...defaultCalc, ...(calc?.find((c: any) => c.user_id === p.user_id) || {}) };
       const channels = enabledChannels(p, global, user);
       const jpRow = jamaatRows?.find((j: any) => j.user_id === p.user_id) || null;
+      const startAt = rows.length;
       if (rulesMode) {
         // Users who turned jamaat reminders off get only waqt rules; everyone else follows
         // their mosque, or the admin's default mosque.
@@ -213,7 +224,7 @@ export async function runScheduler(db: SupabaseClient, now = new Date()) {
           schedules: (personal || []).filter((x: any) => x.user_id === p.user_id), ownName: jpRow?.own_mosque_name || "",
           state: (states || []).find((x: any) => x.user_id === p.user_id) || {},
           profile: learnProfile(mine, { today, threshold: brain.weak_threshold } as any),
-          library: library || [], attendancePrayers, now, lookaheadHours: lookahead,
+          library: library || [], attendancePrayers, catalog, now, lookaheadHours: lookahead,
         }));
       }
       // হাজিরা messages run alongside whichever reminders are on.
@@ -222,6 +233,15 @@ export async function runScheduler(db: SupabaseClient, now = new Date()) {
           user, prefs: p, schedules: attSchedules, channels, location: loc, settings: cs, overrides: overrides || [],
           mosque: pickMosque(jpRow, mosques || []), calendar: calendar || [], now, lookaheadHours: lookahead,
         }));
+      }
+      // This user's Telegram chat: a copy of every brain / হাজিরা message planned above.
+      const acc = (tgLinked || []).find((a: any) => a.user_id === p.user_id);
+      if (acc && (brain.enabled || attSchedules?.length)) {
+        const mine = rows.slice(startAt);
+        if (mine.some((r: any) => String(r.kind).startsWith("brain_") || r.kind === "attendance") || !brain.enabled) {
+          rows.push(...mirrorToTelegram(mine, acc, tg));
+          if (brain.enabled) mirrored.add(acc.id);
+        }
       }
       users++;
     }
@@ -236,7 +256,7 @@ export async function runScheduler(db: SupabaseClient, now = new Date()) {
   inserted += await planDueAnnouncements(db, now);
   // Telegram: the same prayer times, planned into the same queue. A Telegram problem never stops the rest.
   let telegram: any = null;
-  try { telegram = await planTelegramJobs(db, { now, lookaheadHours: lookahead }); inserted += telegram.inserted || 0; }
+  try { telegram = await planTelegramJobs(db, { now, lookaheadHours: lookahead, mirrored }); inserted += telegram.inserted || 0; }
   catch (e) { await healthLog(db, "telegram", "warning", `Telegram planning failed: ${String((e as Error)?.message || e).slice(0, 300)}`); }
   const attendance = attSchedules?.length || 0;
   await healthLog(db, "scheduler", "ok", `users ${users}, planned ${planned}, new ${inserted}${moved ? `, moved ${moved}` : ""}${brain.enabled ? ", brain on" : ""}${rules.length ? `, rules ${rules.length}` : ""}${attendance ? `, attendance ${attendance}` : ""}`, { users, planned, inserted, moved, lookahead, rules: rules.length, attendance, brain: brain.enabled });

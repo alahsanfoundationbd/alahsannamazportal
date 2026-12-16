@@ -382,7 +382,7 @@ export function emailLimit(settings = {}) {
 }
 
 // ---------- signed one-tap links (prayed / snooze / unsubscribe) ----------
-export const RULE_TOKEN_ACTIONS = ["prayed", "snooze", "later", "done", "unsubscribe", "att_prayed", "att_not_prayed", "att_qada"];
+export const RULE_TOKEN_ACTIONS = ["prayed", "snooze", "later", "done", "unsubscribe", "att_prayed", "att_not_prayed", "att_qada", "att_jamaat", "att_alone"];
 export const ruleTokenMessage = ({ u, d, p, a, r, e }) => `rule.v1.${u}.${d}.${p}.${a}.${r}.${e}`;
 const b64url = (buf) => {
   let s = "";

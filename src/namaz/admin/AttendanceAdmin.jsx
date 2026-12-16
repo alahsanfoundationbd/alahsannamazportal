@@ -8,7 +8,7 @@ import { NavLink, Navigate, Route, Routes } from "react-router-dom";
 import toast from "react-hot-toast";
 import { useNamaz } from "../context/NamazContext";
 import { Button, Card, Field, Notice, SectionTitle, Toggle, inputCls } from "../components/ui";
-import { ATT_BADGE, ATT_RESPONSES, attLabel, describeSchedule, validateScheduleForm } from "../lib/attendance";
+import { ATT_ALL_RESPONSES, ATT_BADGE, ATT_RESPONSES, REPLY_KEYS, attLabel, describeSchedule, validateScheduleForm } from "../lib/attendance";
 import { SECTION_BN, bnNum as bn } from "./labels";
 
 const PRAYERS = ["fajr", "dhuhr", "asr", "maghrib", "isha", "jumuah"];
@@ -172,7 +172,7 @@ function Replies() {
   const set = (r, k, v) => setVal((x) => ({ ...x, [r]: { ...(x[r] || {}), [k]: v } }));
   const toggleCh = (r, c) => { const cur = new Set(val[r]?.channels || ["email", "push"]); cur.has(c) ? cur.delete(c) : cur.add(c); set(r, "channels", [...cur]); };
   const save = async () => {
-    for (const r of ATT_RESPONSES) if (!String(val[r]?.title || "").trim() || !String(val[r]?.body || "").trim()) return toast.error(`${REPLY_INFO[r][0]}: শিরোনাম ও মূল লেখা দিন`);
+    for (const r of REPLY_KEYS) if (!String(val[r]?.title || "").trim() || !String(val[r]?.body || "").trim()) return toast.error(`${REPLY_INFO[r][0]}: শিরোনাম ও মূল লেখা দিন`);
     setBusy(true);
     const { error } = await supabase.from("platform_settings").upsert({ key: "attendance_replies", value: val, is_public: false }, { onConflict: "key" });
     setBusy(false);
@@ -181,13 +181,13 @@ function Replies() {
   return (
     <div className="space-y-4">
       <Notice tone="blue">ব্যবহারকারী হাজিরায় উত্তর দেওয়ামাত্র ইঞ্জিন এই মেসেজ তার জিমেইল ও ফোনে পাঠায় (এক মিনিটের মধ্যে)। একই উত্তর দুবার দিলে মেসেজ একবারই যায়। {VARS}</Notice>
-      {ATT_RESPONSES.map((r) => {
+      {REPLY_KEYS.map((r) => {
         const v = val[r] || {};
         const ch = v.channels || ["email", "push"];
         return (
           <Card key={r}>
             <SectionTitle right={<Toggle label="চালু" checked={v.enabled !== false} onChange={(x) => set(r, "enabled", x)} />}>
-              <span className={`me-2 rounded-full px-2 py-0.5 text-sm ${ATT_BADGE[r]}`}>{attLabel(r)}</span>{REPLY_INFO[r][0]} → {REPLY_INFO[r][1]}
+              <span className={`me-2 rounded-full px-2 py-0.5 text-sm ${ATT_BADGE[r]}`}>{r === "prayed" ? "জামাতে / একা পড়েছি" : attLabel(r)}</span>{REPLY_INFO[r][0]} → {REPLY_INFO[r][1]}
             </SectionTitle>
             <div className="mb-3 flex flex-wrap gap-4 text-sm">
               {[["email", "জিমেইল"], ["push", "ফোন নোটিফিকেশন"]].map(([c, label]) => (
@@ -220,14 +220,16 @@ function Report() {
   }, [supabase, from, to]);
   useEffect(() => { load(); }, [load]);
   const filtered = useMemo(() => (rows || []).filter((r) => !q || `${r.full_name || ""} ${r.email || ""}`.toLowerCase().includes(q.toLowerCase())), [rows, q]);
-  const totals = useMemo(() => Object.fromEntries(ATT_RESPONSES.map((r) => [r, filtered.filter((x) => x.response === r).length])), [filtered]);
+  const totals = useMemo(() => Object.fromEntries(ATT_ALL_RESPONSES.map((r) => [r, filtered.filter((x) => x.response === r).length])), [filtered]);
+  // Older answers ("নামাজ পড়েছি", before জামাতে/একা) get their own column only when the range has some.
+  const shown = useMemo(() => (totals.prayed ? ATT_ALL_RESPONSES : ATT_RESPONSES), [totals]);
   const perUser = useMemo(() => {
     const m = new Map();
     for (const r of filtered) {
-      const k = r.user_id; const cur = m.get(k) || { name: r.full_name || r.email || "—", email: r.email, prayed: 0, not_prayed: 0, qada: 0 };
-      cur[r.response]++; m.set(k, cur);
+      const k = r.user_id || `tg:${r.full_name}`; const cur = m.get(k) || { name: r.full_name || r.email || "—", email: r.email || (r.user_id ? "" : "Telegram"), jamaat: 0, alone: 0, prayed: 0, not_prayed: 0, qada: 0 };
+      cur[r.response] = (cur[r.response] || 0) + 1; m.set(k, cur);
     }
-    return [...m.values()].sort((a, b) => b.prayed - a.prayed);
+    return [...m.values()].sort((a, b) => (b.jamaat + b.alone + b.prayed) - (a.jamaat + a.alone + a.prayed));
   }, [filtered]);
   const csv = () => {
     const lines = [["তারিখ", "ওয়াক্ত", "উত্তর", "মাধ্যম", "সময়", "নাম", "ইমেইল"], ...filtered.map((r) => [r.prayer_date, SECTION_BN[r.prayer], attLabel(r.response), r.source, new Date(r.responded_at).toLocaleString("bn-BD", { timeZone: TZ }), r.full_name || "", r.email || ""])];
@@ -244,16 +246,16 @@ function Report() {
           <Button variant="outline" onClick={load}>রিফ্রেশ</Button>
           <Button variant="outline" onClick={csv} disabled={!filtered.length}>CSV ডাউনলোড</Button>
         </div>
-        <div className="mt-4 grid grid-cols-3 gap-2 text-center">
-          {ATT_RESPONSES.map((r) => <div key={r} className={`rounded-xl p-3 ${ATT_BADGE[r]}`}><p className="text-2xl font-bold">{bn(totals[r] || 0)}</p><p className="text-xs">{attLabel(r)}</p></div>)}
+        <div className="mt-4 grid grid-cols-2 gap-2 text-center sm:grid-cols-5">
+          {shown.map((r) => <div key={r} className={`rounded-xl p-3 ${ATT_BADGE[r]}`}><p className="text-2xl font-bold">{bn(totals[r] || 0)}</p><p className="text-xs">{attLabel(r)}</p></div>)}
         </div>
       </Card>
       <Card>
         <SectionTitle>ব্যবহারকারী অনুযায়ী</SectionTitle>
         {!perUser.length ? <p className="text-sm text-gray-500">{rows === null ? "লোড হচ্ছে…" : "এই সময়ে কোনো হাজিরা নেই।"}</p> : (
           <div className="overflow-x-auto"><table className="w-full min-w-[480px] text-sm">
-            <thead><tr className="text-gray-500"><th className="p-2 text-start">নাম</th>{ATT_RESPONSES.map((r) => <th key={r} className="p-2">{attLabel(r)}</th>)}</tr></thead>
-            <tbody>{perUser.map((u) => <tr key={u.email || u.name} className="border-t border-gray-100 dark:border-slate-700"><td className="p-2">{u.name}<span className="block text-xs text-gray-500">{u.email}</span></td>{ATT_RESPONSES.map((r) => <td key={r} className="p-2 text-center">{bn(u[r])}</td>)}</tr>)}</tbody>
+            <thead><tr className="text-gray-500"><th className="p-2 text-start">নাম</th>{shown.map((r) => <th key={r} className="p-2">{attLabel(r)}</th>)}</tr></thead>
+            <tbody>{perUser.map((u) => <tr key={u.email || u.name} className="border-t border-gray-100 dark:border-slate-700"><td className="p-2">{u.name}<span className="block text-xs text-gray-500">{u.email}</span></td>{shown.map((r) => <td key={r} className="p-2 text-center">{bn(u[r] || 0)}</td>)}</tr>)}</tbody>
           </table></div>
         )}
       </Card>

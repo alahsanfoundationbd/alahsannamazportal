@@ -16,6 +16,7 @@ export const KIND_LABELS = {
     attendance: "হাজিরা", attendance_reply: "হাজিরা", announcement: "অ্যাডমিনের বার্তা", welcome: "স্বাগতম", congrats: "অভিনন্দন",
     rule_reminder: "রিমাইন্ডার", rule_followup: "রিমাইন্ডার", rule_snooze: "রিমাইন্ডার", rule_manual: "অ্যাডমিনের বার্তা", rule_test: "টেস্ট", test: "টেস্ট",
     brain_step: "নামাজের আহ্বান", brain_ask: "হাজিরা", brain_last_call: "শেষ সতর্কতা", brain_missed: "ছুটে যাওয়া নামাজ", brain_report: "প্রতিবেদন",
+    brain_custom: "নামাজের বার্তা", brain_nasihat: "নসিহত",
     guardian: "অগ্রগতি শেয়ার", sehri: "সেহরি", iftar: "ইফতার",
   },
   en: {
@@ -23,6 +24,7 @@ export const KIND_LABELS = {
     attendance: "Attendance", attendance_reply: "Attendance", announcement: "Admin message", welcome: "Welcome", congrats: "Congratulations",
     rule_reminder: "Reminder", rule_followup: "Reminder", rule_snooze: "Reminder", rule_manual: "Admin message", rule_test: "Test", test: "Test",
     brain_step: "Prayer call", brain_ask: "Attendance", brain_last_call: "Last call", brain_missed: "Missed prayer", brain_report: "Report",
+    brain_custom: "Prayer message", brain_nasihat: "Reminder",
     guardian: "Progress sharing", sehri: "Sehri", iftar: "Iftar",
   },
 };
@@ -84,7 +86,7 @@ export function actionTarget(url = "") {
 }
 
 /** Does the message already carry its own "prayed" answer button? */
-export const hasPrayedAction = (n) => (Array.isArray(n?.actions) ? n.actions : []).some((a) => a?.kind === "prayed");
+export const hasPrayedAction = (n) => (Array.isArray(n?.actions) ? n.actions : []).some((a) => ["prayed", "jamaat", "alone", "att_prayed", "att_jamaat", "att_alone"].includes(a?.kind));
 
 // ---------- Sound ----------
 let ctx = null;
