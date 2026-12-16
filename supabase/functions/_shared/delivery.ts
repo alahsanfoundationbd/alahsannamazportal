@@ -10,6 +10,8 @@ import { ATT_ACTIONS, ATT_LABELS, ATT_RESPONSES, attendanceOpenUrl, attendancePu
 import { brandEmail, emailBrand } from "./emailBrand.js";
 import { healthLog, platformSettings } from "./server.ts";
 import { BRAIN_KINDS, modeSkipReason, normalizeBrain, periodSummary, renderBrainMessage, renderReportMessage, streaks } from "./brainCore.js";
+import { brainAnswers as answersFor } from "./telegramCore.js";
+import { loadCatalog } from "./server.ts";
 import { emailVerifiedMap } from "./scheduler.ts";
 import { coveredLocally, fcmMessage } from "./nativeCore.js";
 import { fcmConfigured, sendFcm } from "./fcm.ts";
@@ -142,6 +144,8 @@ export async function deliverDueJobs(db: SupabaseClient, { batch = 500, ahead = 
     ])
     : [{ data: [] }, { data: [] }, { data: [] }];
   const contentById = new Map((contents || []).map((c: any) => [c.id, c]));
+  // The admin's message list (edited texts and own messages); missing table = built-in texts.
+  const catalog = brainJobs.length ? await loadCatalog(db) : [];
   for (const a of (brainAnswers || []) as any[]) attended.add(`${a.user_id}|${a.prayer_date}|${a.prayer === "jumuah" ? "dhuhr" : a.prayer}`);
   const brainReason = (job: Job) => {
     if (!BRAIN_KINDS.includes(job.kind)) return null;
@@ -227,8 +231,8 @@ export async function deliverDueJobs(db: SupabaseClient, { batch = 500, ahead = 
     return out;
   };
   const BRAIN_BUTTONS: Record<string, Record<string, string>> = {
-    bn: { prayed: "নামাজ পড়েছি", not_prayed: "এখনো পড়িনি", qada: "কাজা আদায় করেছি" },
-    en: { prayed: "I prayed", not_prayed: "Not yet", qada: "I made it up" },
+    bn: { prayed: "নামাজ পড়েছি", jamaat: "জামাতে পড়েছি", alone: "একা পড়েছি", not_prayed: "এখনো পড়িনি", qada: "কাযা আদায় করেছি" },
+    en: { prayed: "I prayed", jamaat: "Prayed in jamaat", alone: "Prayed alone", not_prayed: "Not yet", qada: "Made it up (qada)" },
   };
   const renderBrain = async (job: Job) => {
     const p = job.payload || {};
@@ -247,8 +251,8 @@ export async function deliverDueJobs(db: SupabaseClient, { batch = 500, ahead = 
       return msg;
     }
     const content = p.content_id ? contentById.get(p.content_id) || null : null;
-    const msg: any = renderBrainMessage({ ...p, kind: job.kind }, content);
-    const which = job.kind === "brain_ask" ? ["prayed", "not_prayed", "qada"] : job.kind === "brain_missed" ? ["qada", "prayed"] : ["prayed"];
+    const msg: any = renderBrainMessage({ ...p, kind: job.kind }, content, catalog);
+    const which: string[] = answersFor(job.kind);
     const tokens = await brainTokens(job, which);
     const urls = Object.fromEntries(Object.entries(tokens).map(([r, t]) => [r, `${siteUrl}/namaz/action?${new URLSearchParams(t as any).toString()}`]));
     msg.link = p.adhan ? `/namaz?adhan=${p.prayer}` : job.kind === "brain_ask" ? attendanceOpenUrl(p) : `/namaz?prayer=${p.prayer}`;

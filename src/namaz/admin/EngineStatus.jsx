@@ -12,7 +12,7 @@ const when = (d) => (d ? new Date(d).toLocaleString("bn-BD", { timeZone: TZ, dat
 const ago = (d) => { if (!d) return "কখনো না"; const m = Math.round((Date.now() - new Date(d).getTime()) / 60000); return m < 1 ? "এইমাত্র" : m < 60 ? `${bn(m)} মিনিট আগে` : m < 1440 ? `${bn(Math.round(m / 60))} ঘণ্টা আগে` : `${bn(Math.round(m / 1440))} দিন আগে`; };
 const CRON_BN = { "namaz-scheduler": "সময়সূচি তৈরি (প্রতি ১০ মিনিট)", "namaz-dispatcher": "মেসেজ পাঠানো (প্রতি মিনিট)", "namaz-cleanup": "পরিষ্কার (দিনে একবার)" };
 const CH_BN = { email: "জিমেইল", push: "ফোন নোটিফিকেশন", in_app: "পোর্টাল ইনবক্স" };
-const KIND_BN = { attendance: "হাজিরা", attendance_reply: "হাজিরার উত্তর", rule_reminder: "ওয়াক্ত রিমাইন্ডার", rule_test: "পরীক্ষা", test: "পরীক্ষা", jamaat_reminder: "জামাত রিমাইন্ডার" };
+const KIND_BN = { attendance: "হাজিরা", attendance_reply: "হাজিরার উত্তর", rule_reminder: "ওয়াক্ত রিমাইন্ডার", rule_test: "পরীক্ষা", test: "পরীক্ষা", jamaat_reminder: "জামাত রিমাইন্ডার", brain_step: "ধাপ", brain_ask: "হাজিরা প্রশ্ন", brain_last_call: "শেষ ডাক", brain_missed: "ছুটে গেলে", brain_report: "রিপোর্ট", brain_custom: "নিজের বার্তা", brain_nasihat: "দৈনিক নসিহত" };
 
 export default function EngineStatus() {
   const { supabase } = useNamaz();
@@ -69,7 +69,7 @@ export default function EngineStatus() {
 
       <Card>
         <SectionTitle>আজকের হাজিরা</SectionTitle>
-        <div className="flex flex-wrap gap-2">{["prayed", "not_prayed", "qada"].map((r) => <span key={r} className={`rounded-full px-3 py-1 text-sm ${ATT_BADGE[r]}`}>{attLabel(r)}: {bn(s.attendance_today?.[r] || 0)}</span>)}</div>
+        <div className="flex flex-wrap gap-2">{["jamaat", "alone", "prayed", "not_prayed", "qada"].map((r) => <span key={r} className={`rounded-full px-3 py-1 text-sm ${ATT_BADGE[r]}`}>{attLabel(r)}: {bn(s.attendance_today?.[r] || 0)}</span>)}</div>
       </Card>
 
       <Card>

@@ -13,3 +13,4 @@ for f in supabase/migrations/*.sql; do $P -f "$f" >/dev/null 2>&1 || { echo "mig
 echo "migrations applied; re-running for idempotency"
 for f in supabase/migrations/*.sql; do $P -f "$f" >/dev/null 2>&1 || { echo "re-run failed: $f"; exit 1; }; done
 $P -f supabase/tests/rls_test.sql 2>&1 | grep -E "PASS|FAIL|ERROR|PASSED"
+$P -f supabase/tests/parity_test.sql 2>&1 | grep -E "PASS|FAIL|ERROR|PASSED"

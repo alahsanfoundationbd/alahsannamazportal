@@ -62,3 +62,9 @@ export async function enqueue(db: SupabaseClient, rows: any[]) {
   }
   return inserted;
 }
+
+/** The admin's message list (message_catalog). Empty when the table is not there yet. */
+export async function loadCatalog(db: SupabaseClient) {
+  const { data, error } = await db.from("message_catalog").select("*").order("sort").order("created_at");
+  return error ? [] : (data || []);
+}

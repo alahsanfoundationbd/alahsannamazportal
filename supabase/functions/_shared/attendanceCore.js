@@ -14,15 +14,21 @@ import { DEFAULT_EMAIL_BRAND, brandedEmailHtml } from "./emailBrand.js";
 export const ATT_PRAYERS = ["fajr", "dhuhr", "asr", "maghrib", "isha", "jumuah"];
 export const ATT_TIMINGS = ["fixed", "jamaat", "waqt"];
 export const ATT_CHANNELS = ["push", "email"];
-export const ATT_RESPONSES = ["prayed", "not_prayed", "qada"];
-/** Signed-token actions for the three answers. */
-export const ATT_ACTIONS = { prayed: "att_prayed", not_prayed: "att_not_prayed", qada: "att_qada" };
-export const ATT_ACTION_TO_RESPONSE = { att_prayed: "prayed", att_not_prayed: "not_prayed", att_qada: "qada" };
+/** The four answers of the question (web, email, push and Telegram): জামাতে · একা · এখনো পড়িনি · কাযা. */
+export const ATT_RESPONSES = ["jamaat", "alone", "not_prayed", "qada"];
+/** Every answer the database keeps ("prayed" = older answers, before জামাতে/একা). */
+export const ATT_ALL_RESPONSES = ["jamaat", "alone", "prayed", "not_prayed", "qada"];
+/** Reply settings (শুকরিয়া / নসিহত) are per outcome: জামাতে and একা share the "prayed" reply. */
+export const REPLY_KEYS = ["prayed", "not_prayed", "qada"];
+export const replyKeyOf = (r) => (r === "jamaat" || r === "alone" || r === "prayed" ? "prayed" : r === "qada" ? "qada" : "not_prayed");
+/** Signed-token actions for the answers. */
+export const ATT_ACTIONS = { jamaat: "att_jamaat", alone: "att_alone", prayed: "att_prayed", not_prayed: "att_not_prayed", qada: "att_qada" };
+export const ATT_ACTION_TO_RESPONSE = { att_jamaat: "jamaat", att_alone: "alone", att_prayed: "prayed", att_not_prayed: "not_prayed", att_qada: "qada" };
 export const ATT_LABELS = {
-  bn: { prayed: "নামাজ পড়েছি", not_prayed: "নামাজ পড়িনি", qada: "কাজা আদায় করেছি" },
-  en: { prayed: "I prayed", not_prayed: "I didn't pray", qada: "I made it up (qada)" },
+  bn: { jamaat: "জামাতে পড়েছি", alone: "একা পড়েছি", prayed: "নামাজ পড়েছি", not_prayed: "এখনো পড়িনি", qada: "কাযা আদায় করেছি" },
+  en: { jamaat: "Prayed in jamaat", alone: "Prayed alone", prayed: "I prayed", not_prayed: "Not yet", qada: "Made it up (qada)" },
 };
-export const ATT_COLORS = { prayed: "#15803d", not_prayed: "#b91c1c", qada: "#b45309" };
+export const ATT_COLORS = { jamaat: "#1E5FAF", alone: "#4A90E2", prayed: "#4A90E2", not_prayed: "#b91c1c", qada: "#475569" };
 const BD_TZ = "Asia/Dhaka";
 
 const int = (v, lo, hi, fallback) => {
@@ -164,7 +170,7 @@ export const DEFAULT_REPLIES = {
 /** Admin reply settings with defaults filled in. */
 export function normalizeReplies(raw = {}) {
   const out = {};
-  for (const r of ATT_RESPONSES) {
+  for (const r of REPLY_KEYS) {
     const v = { ...DEFAULT_REPLIES[r], ...((raw && raw[r]) || {}) };
     const ch = [...new Set((Array.isArray(v.channels) ? v.channels : []).filter((c) => ATT_CHANNELS.includes(c)))];
     out[r] = { enabled: v.enabled !== false, channels: ch, title: str(v.title, 160), body: str(v.body, 2000), nasihat: str(v.nasihat, 2000), email_subject: str(v.email_subject, 160) };
@@ -215,7 +221,8 @@ export function renderAttendanceMessage(schedule, payload = {}, { actionUrls = {
  */
 export function renderAttendanceReply(replies, payload = {}, { brand = null, siteUrl = "", manageUrl = "" } = {}) {
   const all = normalizeReplies(replies);
-  const r = ATT_RESPONSES.includes(payload?.response) ? payload.response : "prayed";
+  const answer = ATT_ALL_RESPONSES.includes(payload?.response) ? payload.response : "prayed";
+  const r = replyKeyOf(answer);
   const cfg = all[r];
   const lang = payload?.language === "en" ? "en" : "bn";
   const vars = attendanceVars(payload, lang);
@@ -229,13 +236,13 @@ export function renderAttendanceReply(replies, payload = {}, { brand = null, sit
   ].filter(Boolean);
   const html = emailHtml(brand, { title, body, nasihat, links, lang, accent: ATT_COLORS[r] });
   const text = [title, "", body, nasihat ? `\n${nasihat}` : ""].join("\n").trim();
-  return { title, body: nasihat ? `${body}\n\n${nasihat}`.trim() : body, subject, html, text, response: r };
+  return { title, body: nasihat ? `${body}\n\n${nasihat}`.trim() : body, subject, html, text, response: answer };
 }
 
-/** Push buttons (browsers show two): পড়েছি + পড়িনি. Tapping the notification opens all three. */
+/** Push buttons (browsers show two): জামাতে + একা. Tapping the notification opens all four. */
 export function attendancePushActions(tokens = {}, lang = "bn") {
   const actions = []; const respond = {};
-  for (const r of ["prayed", "not_prayed"]) {
+  for (const r of ["jamaat", "alone"]) {
     const a = ATT_ACTIONS[r];
     if (!tokens[r]) continue;
     actions.push({ action: a, title: ATT_LABELS[lang][r] });
@@ -249,6 +256,8 @@ export const attendanceOpenUrl = (payload = {}) => `/namaz?attend=${payload.pray
 
 /** Tracker status an answer writes (Jumu'ah is the Dhuhr slot). */
 export function trackerFor(response, current = null) {
+  if (response === "jamaat") return "jamaat";
+  if (response === "alone") return current === "late" ? "late" : "on_time";
   if (response === "prayed") return ["jamaat", "on_time", "late"].includes(current) ? current : "on_time";
   return response === "qada" ? "qada" : "missed";
 }

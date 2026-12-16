@@ -2,17 +2,27 @@
 // one answer per user, date and prayer; the tracker and the reply message
 // (শুকরিয়া / নসিহত) are written by the database function.
 export const ATT_PRAYERS = ["fajr", "dhuhr", "asr", "maghrib", "isha"];
-export const ATT_RESPONSES = ["prayed", "not_prayed", "qada"];
+/** The four answers asked everywhere (web, email, push, Telegram). */
+export const ATT_RESPONSES = ["jamaat", "alone", "not_prayed", "qada"];
+/** Every answer kept in the database ("prayed" = answers given before জামাতে/একা). */
+export const ATT_ALL_RESPONSES = ["jamaat", "alone", "prayed", "not_prayed", "qada"];
+/** Reply settings (শুকরিয়া / নসিহত): জামাতে and একা share the "prayed" reply. */
+export const REPLY_KEYS = ["prayed", "not_prayed", "qada"];
+export const replyKeyOf = (r) => (r === "jamaat" || r === "alone" || r === "prayed" ? "prayed" : r === "qada" ? "qada" : "not_prayed");
 export const ATT_LABELS = {
-  bn: { prayed: "নামাজ পড়েছি", not_prayed: "নামাজ পড়িনি", qada: "কাজা আদায় করেছি" },
-  en: { prayed: "I prayed", not_prayed: "I didn't pray", qada: "I made it up (qada)" },
+  bn: { jamaat: "জামাতে পড়েছি", alone: "একা পড়েছি", prayed: "নামাজ পড়েছি", not_prayed: "এখনো পড়িনি", qada: "কাযা আদায় করেছি" },
+  en: { jamaat: "Prayed in jamaat", alone: "Prayed alone", prayed: "I prayed", not_prayed: "Not yet", qada: "Made it up (qada)" },
 };
 export const ATT_STYLE = {
+  jamaat: "bg-blue-700 text-white hover:bg-blue-800",
+  alone: "bg-blue-500 text-white hover:bg-blue-600",
   prayed: "bg-blue-600 text-white hover:bg-blue-700",
   not_prayed: "bg-red-600 text-white hover:bg-red-700",
   qada: "bg-slate-600 text-white hover:bg-slate-700",
 };
 export const ATT_BADGE = {
+  jamaat: "bg-blue-200 text-blue-900 dark:bg-blue-500/30 dark:text-blue-200",
+  alone: "bg-blue-100 text-blue-800 dark:bg-blue-500/20 dark:text-blue-300",
   prayed: "bg-blue-100 text-blue-800 dark:bg-blue-500/20 dark:text-blue-300",
   not_prayed: "bg-red-100 text-red-800 dark:bg-red-500/20 dark:text-red-300",
   qada: "bg-slate-100 text-slate-800 dark:bg-slate-500/20 dark:text-slate-300",
@@ -29,7 +39,7 @@ export async function sendAttendance(supabase, { date, prayer, response, source 
 /** The reply the user gets, shown right after answering. */
 export function thanksText(response, lang = "bn") {
   const bn = lang !== "en";
-  if (response === "prayed") return bn ? "আলহামদুলিল্লাহ! হাজিরা সংরক্ষিত হয়েছে। আল্লাহ কবুল করুন।" : "Alhamdulillah! Attendance saved. May Allah accept it.";
+  if (replyKeyOf(response) === "prayed") return bn ? "আলহামদুলিল্লাহ! হাজিরা সংরক্ষিত হয়েছে। আল্লাহ কবুল করুন।" : "Alhamdulillah! Attendance saved. May Allah accept it.";
   if (response === "qada") return bn ? "কাজা আদায়ের হাজিরা সংরক্ষিত হয়েছে। আল্লাহ কবুল করুন।" : "Qada saved. May Allah accept it.";
   return bn ? "হাজিরা সংরক্ষিত হয়েছে। ওয়াক্ত থাকতে আদায় করে নিন; আপনার জিমেইলে একটি নসিহত যাচ্ছে।" : "Saved. Please pray while there is time; a reminder is on its way to your Gmail.";
 }

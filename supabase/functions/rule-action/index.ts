@@ -33,11 +33,13 @@ Deno.serve(async (req) => {
       _user: userId, _date: date, _prayer: prayer, _response: attResponse, _source: source, _schedule: fields.r !== "-" ? fields.r : null,
     });
     if (error) return json({ ok: false, error: "হাজিরা সংরক্ষণ করা যায়নি, পরে আবার চেষ্টা করুন।" }, 500);
-    const message = {
+    const message = ({
+      jamaat: "আলহামদুলিল্লাহ! আপনার হাজিরা \"জামাতে পড়েছি\" হিসেবে সংরক্ষিত হয়েছে। আল্লাহ কবুল করুন।",
+      alone: "আলহামদুলিল্লাহ! আপনার হাজিরা \"একা পড়েছি\" হিসেবে সংরক্ষিত হয়েছে। আল্লাহ কবুল করুন।",
       prayed: "আলহামদুলিল্লাহ! আপনার হাজিরা \"নামাজ পড়েছি\" হিসেবে সংরক্ষিত হয়েছে। আল্লাহ কবুল করুন।",
-      not_prayed: "আপনার হাজিরা \"নামাজ পড়িনি\" হিসেবে সংরক্ষিত হয়েছে। ওয়াক্ত থাকতে আদায় করে নিন; আপনার জিমেইলে একটি নসিহত পাঠানো হচ্ছে।",
+      not_prayed: "আপনার হাজিরা \"এখনো পড়িনি\" হিসেবে সংরক্ষিত হয়েছে। ওয়াক্ত থাকতে আদায় করে নিন; আপনার জিমেইলে একটি নসিহত পাঠানো হচ্ছে।",
       qada: "আপনার হাজিরা \"কাজা আদায় করেছি\" হিসেবে সংরক্ষিত হয়েছে। আল্লাহ কবুল করুন।",
-    }[attResponse];
+    } as Record<string, string>)[attResponse];
     return json({ ok: true, action, response: attResponse, date, prayer, ...(data || {}), message });
   }
 

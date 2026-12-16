@@ -62,7 +62,7 @@ self.addEventListener("notificationclick", (event) => {
         });
         const out = await res.json().catch(() => ({}));
         if (!res.ok || !out.ok) throw new Error(String(res.status));
-        const head = { prayed: "আলহামদুলিল্লাহ", done: "আলহামদুলিল্লাহ", att_prayed: "আলহামদুলিল্লাহ হাজিরা সংরক্ষিত", att_not_prayed: "হাজিরা সংরক্ষিত — সময় থাকতে পড়ে নিন", att_qada: "কাজা আদায়ের হাজিরা সংরক্ষিত" }[event.action] || "ঠিক আছে";
+        const head = { prayed: "আলহামদুলিল্লাহ", done: "আলহামদুলিল্লাহ", att_prayed: "আলহামদুলিল্লাহ হাজিরা সংরক্ষিত", att_jamaat: "আলহামদুলিল্লাহ, জামাতে হাজিরা সংরক্ষিত", att_alone: "আলহামদুলিল্লাহ হাজিরা সংরক্ষিত", att_not_prayed: "হাজিরা সংরক্ষিত — সময় থাকতে পড়ে নিন", att_qada: "কাজা আদায়ের হাজিরা সংরক্ষিত" }[event.action] || "ঠিক আছে";
         await self.registration.showNotification(head, {
           body: out.message || "", icon: "/namaz-icon-192.png", badge: "/namaz-icon-192.png", tag: n.tag || undefined,
         });

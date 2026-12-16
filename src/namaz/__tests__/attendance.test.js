@@ -72,16 +72,16 @@ describe("attendance job planning", () => {
 
 describe("attendance messages", () => {
   const payload = { prayer: "dhuhr", date: "2026-12-03", prayer_time: "2026-12-03T07:30:00Z", timezone: TZ, language: "bn" };
-  it("email has the three answers as links", () => {
-    const urls = { prayed: "https://x/p", not_prayed: "https://x/n", qada: "https://x/q" };
+  it("email has the four answers as links", () => {
+    const urls = { jamaat: "https://x/j", alone: "https://x/a", not_prayed: "https://x/n", qada: "https://x/q" };
     const m = renderAttendanceMessage(base, payload, { actionUrls: urls });
     expect(m.title).toBe("হাজিরা: যোহর");
-    expect(m.buttons.map((b) => b.label)).toEqual(["নামাজ পড়েছি", "নামাজ পড়িনি", "কাজা আদায় করেছি"]);
+    expect(m.buttons.map((b) => b.label)).toEqual(["জামাতে পড়েছি", "একা পড়েছি", "এখনো পড়িনি", "কাযা আদায় করেছি"]);
     expect(m.html).toContain("https://x/q");
   });
-  it("push shows two buttons and opens the three-answer pop-up", () => {
-    const a = attendancePushActions({ prayed: { s: 1 }, not_prayed: { s: 2 }, qada: { s: 3 } });
-    expect(a.actions.map((x) => x.action)).toEqual(["att_prayed", "att_not_prayed"]);
+  it("push shows two buttons and opens the four-answer pop-up", () => {
+    const a = attendancePushActions({ jamaat: { s: 1 }, alone: { s: 2 }, not_prayed: { s: 3 }, qada: { s: 4 } });
+    expect(a.actions.map((x) => x.action)).toEqual(["att_jamaat", "att_alone"]);
     expect(attendanceOpenUrl(payload)).toBe("/namaz?attend=dhuhr&d=2026-12-03");
   });
   it("replies: thanks for prayed, nasihat for missed and qada, admin text wins", () => {
