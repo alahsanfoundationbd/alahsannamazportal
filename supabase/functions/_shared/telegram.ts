@@ -97,7 +97,27 @@ async function activeAccounts(db: Db) {
 }
 
 // ---------------------------------------------------------------- planning (from the existing scheduler)
+/**
+ * First run after the bot token is added (or after the project URL changes): read the bot
+ * and register the webhook + commands automatically, so no manual step is needed.
+ */
+export async function ensureBotSetup(db: Db) {
+  if (!telegramConfigured() || (Deno.env.get("TELEGRAM_WEBHOOK_SECRET") || "").length < 24) return null;
+  const expected = `${(Deno.env.get("SUPABASE_URL") || "").replace(/\/$/, "")}/functions/v1/telegram-webhook`;
+  const { data: st } = await db.from("telegram_bot_state").select("bot_username,webhook_url,last_error_at").eq("id", 1).maybeSingle();
+  if (st?.bot_username && st?.webhook_url === expected) return null;
+  // After a failure wait 30 minutes before trying again (the scheduler runs every 10).
+  if (st?.last_error_at && Date.now() - new Date(st.last_error_at).getTime() < 30 * 60000 && !st?.bot_username) return null;
+  const me = await botIdentity(db);
+  if (!me.ok) { await healthLog(db, "telegram", "error", `Telegram bot token is not working: ${me.error}`); return me; }
+  const r = await registerWebhook(db);
+  await healthLog(db, "telegram", r.ok ? "ok" : "error", r.ok ? `Telegram bot @${me.username} ready, webhook registered` : `Telegram webhook failed: ${r.error}`);
+  if (!r.ok) await touchState(db, { last_error: `setWebhook: ${r.error}`, last_error_at: new Date().toISOString() });
+  return r;
+}
+
 export async function planTelegramJobs(db: Db, { now = new Date(), lookaheadHours = 6 } = {}) {
+  try { await ensureBotSetup(db); } catch (e) { console.warn("telegram setup", String((e as Error)?.message || e)); }
   const { all, tg } = await telegramSettings(db);
   if (tg.enabled === false || all.notifications_global?.paused) return { planned: 0, inserted: 0 };
   const accounts = await activeAccounts(db);
