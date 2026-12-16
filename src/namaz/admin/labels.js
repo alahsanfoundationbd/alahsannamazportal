@@ -3,8 +3,8 @@
 // the database; the admin only sees these words.
 export const SECTION_BN = { fajr: "ফজর", dhuhr: "যোহর", asr: "আসর", maghrib: "মাগরিব", isha: "এশা", jumuah: "জুমা", iftar: "ইফতার" };
 export const TAB_BN = { push: "নোটিফিকেশন", email: "জিমেইল" };
-export const CHANNEL_BN = { push: "ফোন/ব্রাউজারের নোটিফিকেশন", email: "জিমেইল", in_app: "পোর্টালের ভেতরে" };
-export const CHANNEL_SHORT = { push: "নোটিফিকেশন", email: "জিমেইল", in_app: "পোর্টাল" };
+export const CHANNEL_BN = { push: "ফোন/ব্রাউজারের নোটিফিকেশন", email: "জিমেইল", in_app: "পোর্টালের ভেতরে", telegram: "Telegram" };
+export const CHANNEL_SHORT = { push: "নোটিফিকেশন", email: "জিমেইল", in_app: "পোর্টাল", telegram: "Telegram" };
 export const STATUS_BN = { pending: "অপেক্ষমাণ", processing: "পাঠানো হচ্ছে", sent: "পাঠানো", failed: "ব্যর্থ", retry: "আবার চেষ্টা হবে", cancelled: "বাতিল", skipped: "বাদ" };
 export const KIND_BN = {
   prayer_reminder: "নামাজের রিমাইন্ডার (পুরনো)", jamaat_reminder: "জামাত রিমাইন্ডার (পুরনো)", nasihat: "নসিহত (পুরনো)", jumuah: "জুমা (পুরনো)",

@@ -13,6 +13,7 @@ import { BRAIN_KINDS, modeSkipReason, normalizeBrain, periodSummary, renderBrain
 import { emailVerifiedMap } from "./scheduler.ts";
 import { coveredLocally, fcmMessage } from "./nativeCore.js";
 import { fcmConfigured, sendFcm } from "./fcm.ts";
+import { deliverTelegramJobs } from "./telegram.ts";
 
 type Job = Record<string, any>;
 
@@ -54,8 +55,28 @@ export async function deliverDueJobs(db: SupabaseClient, { batch = 500, ahead = 
     ? { data: given, error: null }
     : await db.rpc("claim_notification_jobs_window", { _batch: batch, _ahead_seconds: ahead, _shard: shard, _shards: shards });
   if (error) throw error;
-  const jobs: Job[] = claimed || [];
-  if (!jobs.length) return { processed: 0, sent: 0, failed: 0, skipped: 0, retry: 0 };
+  const all: Job[] = claimed || [];
+  if (!all.length) return { processed: 0, sent: 0, failed: 0, skipped: 0, retry: 0 };
+  // Telegram jobs come from the same queue; they go out through the Telegram sender
+  // (its own pacing and rate limits) while the other channels continue below.
+  const tgJobs = all.filter((j) => (j.channel as string) === "telegram");
+  if (tgJobs.length) {
+    const rest = all.filter((j) => (j.channel as string) !== "telegram");
+    const [tg, other] = await Promise.all([
+      preview ? Promise.resolve({ processed: 0, sent: 0, failed: 0, skipped: 0, retry: 0 }) : deliverTelegramJobs(db, tgJobs as any[]).catch(async (e) => {
+        await healthLog(db, "telegram", "error", `Telegram delivery failed: ${String((e as Error)?.message || e).slice(0, 300)}`);
+        // Hand the jobs back so the next run tries them again.
+        for (const j of tgJobs) await db.from("notification_jobs").update({ status: "retry", locked_at: null, next_attempt_at: new Date(Date.now() + 60000).toISOString() }).eq("id", j.id).eq("status", "processing");
+        return { processed: 0, sent: 0, failed: 0, skipped: 0, retry: tgJobs.length };
+      }),
+      rest.length ? deliverDueJobs(db, { batch, ahead, shard, shards, concurrency, jobs: rest, preview }) : Promise.resolve({ processed: 0, sent: 0, failed: 0, skipped: 0, retry: 0 }),
+    ]);
+    const merged: Record<string, any> = { ...other };
+    for (const k of ["processed", "sent", "failed", "skipped", "retry"]) merged[k] = ((other as any)[k] || 0) + ((tg as any)[k] || 0);
+    merged.telegram = tg;
+    return merged;
+  }
+  const jobs: Job[] = all;
 
   const [{ data: templates }, { data: emailTemplates }] = await Promise.all([
     db.from("notification_templates").select("*"), db.from("email_templates").select("*"),

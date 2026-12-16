@@ -26,3 +26,19 @@ verify_jwt = true
 # Android app: pulls its own queued reminders to schedule them as local notifications.
 [functions.device-sync]
 verify_jwt = true
+
+# Telegram: the webhook is called by Telegram itself (checked with the secret header).
+[functions.telegram-webhook]
+verify_jwt = false
+
+# Telegram login: the callback runs before the user is signed in (checks JWT itself for linking).
+[functions.telegram-auth]
+verify_jwt = false
+
+# Signed-in users: one-time Telegram connection link and test message.
+[functions.telegram-link]
+verify_jwt = true
+
+# Super admin Telegram controls (checks super admin itself).
+[functions.telegram-admin]
+verify_jwt = true

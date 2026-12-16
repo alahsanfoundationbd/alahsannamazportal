@@ -23,6 +23,8 @@ import BrainAdmin from "./BrainAdmin";
 import LiveMonitor from "./LiveMonitor";
 import UserJobs from "./UserJobs";
 import { OLD_ADMIN_PATHS } from "./adminHelpers";
+import { FaTelegramPlane } from "react-icons/fa";
+import TelegramAdmin from "./TelegramAdmin";
 import { CHANNEL_SHORT, KIND_BN, LANG_BN, ROLE_BN, SECTION_BN, STATUS_BN, TEMPLATE_BN } from "./labels";
 import { FiActivity, FiCpu, FiBarChart2, FiCalendar, FiClock, FiEdit2, FiGrid, FiMenu, FiPlay, FiSend, FiSettings, FiStar, FiTrash2, FiUsers, FiX } from "react-icons/fi";
 import { useBranding } from "../../context/BrandingContext";
@@ -905,7 +907,7 @@ const MENU = [
   ...SIMPLE_PRAYERS.map((p) => [`prayer/${p}`, FiClock, SECTION_BN[p], p]),
   ["calendar", FiCalendar, "ক্যালেন্ডার", "Calendar"],
 ];
-const MORE_MENU = [["users", FiUsers, "ব্যবহারকারী", "Users"], ["reports", FiBarChart2, "রিপোর্ট", "Reports"], ["settings", FiSettings, "সেটিংস", "Settings"]];
+const MORE_MENU = [["users", FiUsers, "ব্যবহারকারী", "Users"], ["telegram", FaTelegramPlane, "Telegram বট", "Telegram bot"], ["reports", FiBarChart2, "রিপোর্ট", "Reports"], ["settings", FiSettings, "সেটিংস", "Settings"]];
 const ALL_MENU = [...MENU, ...MORE_MENU];
 
 // Brand block on top of the admin menu: the website's own logo, name and
@@ -1023,6 +1025,7 @@ const AdminDashboard = () => {
           <Route path="announcements" element={<AnnouncementsAdmin />} />
           <Route path="ramadan" element={<Ramadan />} />
           <Route path="users" element={<Users />} />
+          <Route path="telegram" element={<TelegramAdmin />} />
           <Route path="reports" element={<Reports />} />
           <Route path="settings/*" element={<Settings />} />
           {Object.entries(OLD_ADMIN_PATHS).map(([from, to]) => <Route key={from} path={from} element={<Navigate to={`/namaz/admin/${to}`} replace />} />)}
